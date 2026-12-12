@@ -1,0 +1,10 @@
+[
+  {
+    "id": "threshold-change",
+    "input": {"applicant": {"age": 32, "score": 710}}
+  },
+  {
+    "id": "still-approved",
+    "input": {"applicant": {"age": 32, "score": 780}}
+  }
+]

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -20,6 +21,16 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "studio":
+		err = runStudio(os.Args[2:])
+	case "project":
+		err = runProject(os.Args[2:])
+	case "serve":
+		err = runServe(os.Args[2:])
+	case "decision":
+		err = runDecision(os.Args[2:])
+	case "release":
+		err = runRelease(os.Args[2:])
 	case "fmt":
 		err = runFmt(os.Args[2:])
 	case "lint":
@@ -220,12 +231,46 @@ func runCompile(args []string) error {
 	}
 	var n any
 	var err error
-	if isDir(fs.Arg(0)) {
-		n, err = bcl.CompileDomainDir(fs.Arg(0), &bcl.Options{Profile: *profile, AllowEnv: true, AllowTime: true, Strict: *strict, EnvFiles: envFiles})
-	} else if *lockfile != "" {
-		n, err = bcl.CompileFileWithLock(fs.Arg(0), *lockfile, &bcl.Options{Profile: *profile, AllowEnv: *allowEnv, Strict: *strict, EnvFiles: envFiles})
+	source := fs.Arg(0)
+	project, projectErr := bcl.FindProject(source)
+	if projectErr == nil {
+		if isDir(source) {
+			source, err = project.DefaultEntryFile()
+			if err != nil {
+				return err
+			}
+		}
+		projectOpts := &bcl.Options{
+			Profile:        *profile,
+			AllowEnv:       *allowEnv,
+			Strict:         *strict,
+			ResolveImports: true,
+			ResolveModules: true,
+			BaseDir:        project.Root,
+			LockfilePath:   filepath.Join(project.Root, filepath.FromSlash(project.Lockfile)),
+			EnvFiles:       envFiles,
+		}
+		if projectOpts.Profile == "" {
+			projectOpts.Profile = project.DefaultProfile
+		}
+		if *lockfile != "" {
+			projectOpts.LockfilePath = *lockfile
+		}
+		var doc *bcl.Document
+		doc, err = bcl.ParsePath(source)
+		if err == nil {
+			n, err = bcl.Compile(doc, projectOpts)
+		}
+	} else if !errors.Is(projectErr, bcl.ErrProjectNotFound) {
+		return projectErr
+	} else if isDir(source) {
+		n, err = bcl.CompileDomainDir(source, &bcl.Options{Profile: *profile, AllowEnv: true, AllowTime: true, Strict: *strict, EnvFiles: envFiles})
 	} else {
-		n, err = bcl.CompileFile(fs.Arg(0), &bcl.Options{Profile: *profile, AllowEnv: *allowEnv, ResolveImports: true, ResolveModules: true, Strict: *strict, EnvFiles: envFiles})
+		opts := &bcl.Options{Profile: *profile, AllowEnv: *allowEnv, Strict: *strict, ResolveImports: true, ResolveModules: true, EnvFiles: envFiles}
+		if *lockfile != "" {
+			opts.LockfilePath = *lockfile
+		}
+		n, err = bcl.CompileFile(source, opts)
 	}
 	if err != nil {
 		return err
@@ -463,6 +508,33 @@ func runModules(args []string) error {
 		if len(args) != 2 {
 			return fmt.Errorf("modules lock requires one file")
 		}
+		lockPath := "bcl.lock"
+		if project, findErr := bcl.FindProject(filepath.Dir(args[1])); findErr == nil {
+			files, err := project.EntryFiles()
+			if err != nil {
+				return err
+			}
+			merged := &bcl.Lockfile{Version: "1"}
+			seen := map[string]bool{}
+			for _, file := range files {
+				doc, err := bcl.ParsePath(file)
+				if err != nil {
+					return err
+				}
+				part, err := bcl.GenerateLockfile(doc, project.Root)
+				if err != nil {
+					return err
+				}
+				for _, module := range part.Modules {
+					if !seen[module.Source] {
+						merged.Modules = append(merged.Modules, module)
+						seen[module.Source] = true
+					}
+				}
+			}
+			lockPath = filepath.Join(project.Root, filepath.FromSlash(project.Lockfile))
+			return bcl.WriteLockfile(lockPath, merged)
+		}
 		doc, err := bcl.ParsePath(args[1])
 		if err != nil {
 			return err
@@ -471,16 +543,32 @@ func runModules(args []string) error {
 		if err != nil {
 			return err
 		}
-		return bcl.WriteLockfile("bcl.lock", lock)
+		return bcl.WriteLockfile(lockPath, lock)
 	case "fetch":
 		fs := flag.NewFlagSet("modules fetch", flag.ExitOnError)
-		lockfile := fs.String("lockfile", "bcl.lock", "lockfile path")
+		lockfile := fs.String("lockfile", "", "lockfile path (defaults to the workspace lockfile or ./bcl.lock)")
 		cacheDir := fs.String("cache", "", "module cache directory")
+		timeout := fs.Duration("timeout", bcl.DefaultFetchTimeout, "timeout for each remote fetch")
+		offline := fs.Bool("offline", false, "use only previously verified cached modules")
+		allowedHosts := multiFlag{}
+		fs.Var(&allowedHosts, "allow-host", "allow remote module host (repeatable)")
 		fs.Parse(args[1:])
 		if fs.NArg() != 1 {
 			return fmt.Errorf("modules fetch requires one file")
 		}
-		return bcl.FetchModules(fs.Arg(0), *lockfile, &bcl.ModuleFetchOptions{CacheDir: *cacheDir})
+		if *lockfile == "" {
+			if project, err := bcl.FindProject(filepath.Dir(fs.Arg(0))); err == nil {
+				*lockfile = filepath.Join(project.Root, filepath.FromSlash(project.Lockfile))
+			} else {
+				*lockfile = "bcl.lock"
+			}
+		}
+		return bcl.FetchModules(fs.Arg(0), *lockfile, &bcl.ModuleFetchOptions{
+			CacheDir:     *cacheDir,
+			Timeout:      *timeout,
+			AllowedHosts: allowedHosts,
+			Offline:      *offline,
+		})
 	case "verify":
 		fs := flag.NewFlagSet("modules verify", flag.ExitOnError)
 		cacheDir := fs.String("cache", "", "module cache directory")
@@ -488,6 +576,8 @@ func runModules(args []string) error {
 		lockfile := "bcl.lock"
 		if fs.NArg() > 0 {
 			lockfile = fs.Arg(0)
+		} else if project, err := bcl.FindProject("."); err == nil {
+			lockfile = filepath.Join(project.Root, filepath.FromSlash(project.Lockfile))
 		}
 		diags := bcl.VerifyModules(lockfile, &bcl.ModuleVerifyOptions{CacheDir: *cacheDir})
 		printDiags(diags)
@@ -526,5 +616,5 @@ func hasErrors(diags []bcl.Diagnostic) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: bcl <fmt|lint|validate|compile|domain|explain|simulate|test|export|codegen|docs|migrate|modules lock|modules fetch|modules verify> [args]")
+	fmt.Fprintln(os.Stderr, "usage: bcl <fmt|lint|validate|compile|domain|explain|simulate|test|export|codegen|docs|migrate|modules|project|decision|serve|studio|release> [args]")
 }

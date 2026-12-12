@@ -1,0 +1,6 @@
+{
+  "name": "below-threshold applicant is denied",
+  "decision": "credit_access",
+  "input": {"applicant": {"age": 32, "score": 650}},
+  "expect": {"effect": "deny", "allowed": false}
+}

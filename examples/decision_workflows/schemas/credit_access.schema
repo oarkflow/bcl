@@ -1,0 +1,6 @@
+schema credit_access {
+  required applicant object {
+    required age number min 0
+    required score number min 300 max 850
+  }
+}

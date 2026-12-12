@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ type LockEntry struct {
 	Source     string `json:"source"`
 	Resolved   string `json:"resolved,omitempty"`
 	Revision   string `json:"revision,omitempty"`
+	Commit     string `json:"commit,omitempty"`
 	Version    string `json:"version,omitempty"`
 	Checksum   string `json:"checksum,omitempty"`
 	Kind       string `json:"kind"`
@@ -37,8 +39,11 @@ type LockEntry struct {
 }
 
 type ModuleFetchOptions struct {
-	CacheDir string
-	Client   *http.Client
+	CacheDir     string
+	Client       *http.Client
+	Timeout      time.Duration
+	AllowedHosts []string
+	Offline      bool
 }
 
 type ModuleVerifyOptions struct {
@@ -77,6 +82,9 @@ func WriteLockfile(path string, lock *Lockfile) error {
 		return err
 	}
 	b = append(b, '\n')
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
 	return os.WriteFile(path, b, 0644)
 }
 
@@ -105,6 +113,12 @@ func (l *Lockfile) Find(source string) *LockEntry {
 }
 
 func VerifyLockEntry(entry LockEntry) error {
+	if entry.Kind == "git" {
+		if entry.Commit == "" || entry.Checksum == "" || entry.Resolved == "" || entry.Extracted == "" {
+			return fmt.Errorf("git module %q is locked but does not have a fetched, pinned commit", entry.Source)
+		}
+		return verifyGitModule(entry.Extracted, entry)
+	}
 	if entry.Checksum == "" || entry.Resolved == "" {
 		return nil
 	}
@@ -167,12 +181,17 @@ func FetchModules(path string, lockfile string, opts *ModuleFetchOptions) error 
 	if lockfile != "" {
 		if existing, err := ReadLockfile(lockfile); err == nil {
 			lock = existing
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("read lockfile: %w", err)
 		}
 	}
 	cacheDir := moduleCacheDir("")
 	// http.DefaultClient has no timeout, so an unreachable registry hangs the fetch
 	// forever rather than failing.
 	client := &http.Client{Timeout: DefaultFetchTimeout}
+	timeout := DefaultFetchTimeout
+	var allowedHosts []string
+	offline := false
 	if opts != nil {
 		if opts.CacheDir != "" {
 			cacheDir = opts.CacheDir
@@ -180,6 +199,14 @@ func FetchModules(path string, lockfile string, opts *ModuleFetchOptions) error 
 		if opts.Client != nil {
 			client = opts.Client
 		}
+		if opts.Timeout > 0 {
+			timeout = opts.Timeout
+			if opts.Client == nil {
+				client = &http.Client{Timeout: timeout}
+			}
+		}
+		allowedHosts = append([]string(nil), opts.AllowedHosts...)
+		offline = opts.Offline
 	}
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		return err
@@ -190,7 +217,16 @@ func FetchModules(path string, lockfile string, opts *ModuleFetchOptions) error 
 			continue
 		}
 		if strings.HasPrefix(entry.Source, "git::") || strings.HasSuffix(entry.Source, ".git") {
-			return fmt.Errorf("git module fetch is not implemented for %q; use registry archive URLs", entry.Source)
+			if err := fetchGitModule(entry, cacheDir, timeout, allowedHosts, offline); err != nil {
+				return err
+			}
+			continue
+		}
+		if offline {
+			return fmt.Errorf("offline mode: cannot fetch registry module %s", entry.Source)
+		}
+		if err := checkFetchHost(firstNonEmpty(entry.ArchiveURL, entry.Resolved), allowedHosts); err != nil {
+			return err
 		}
 		if err := fetchRegistryArchive(entry, cacheDir, client); err != nil {
 			return err
@@ -198,6 +234,111 @@ func FetchModules(path string, lockfile string, opts *ModuleFetchOptions) error 
 	}
 	if lockfile != "" {
 		return WriteLockfile(lockfile, lock)
+	}
+	return nil
+}
+
+func fetchGitModule(entry *LockEntry, cacheDir string, timeout time.Duration, allowedHosts []string, offline bool) error {
+	if entry == nil {
+		return fmt.Errorf("nil git module lock entry")
+	}
+	source := strings.TrimPrefix(entry.Resolved, "git::")
+	if source == "" {
+		source = strings.TrimPrefix(entry.Source, "git::")
+	}
+	if err := validateGitSource(source, allowedHosts); err != nil {
+		return err
+	}
+	if entry.Revision == "" || !validGitRevision(entry.Revision) {
+		return fmt.Errorf("git module %q requires a pinned, usable ref in ?ref=", entry.Source)
+	}
+	if timeout <= 0 {
+		timeout = DefaultFetchTimeout
+	}
+	dst := filepath.Join(cacheDir, cacheKey(entry.Source))
+	if _, err := os.Stat(dst); err == nil && entry.Commit != "" {
+		if err := verifyGitModule(dst, *entry); err != nil {
+			return err
+		}
+		entry.Extracted = dst
+		return nil
+	}
+	if offline {
+		return fmt.Errorf("offline mode: verified git module %s is not cached", entry.Source)
+	}
+	tmpRoot, err := os.MkdirTemp(cacheDir, ".bcl-git-module-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpRoot)
+	checkout := filepath.Join(tmpRoot, "checkout")
+	ctx := context.Background()
+	if err := runGit(ctx, timeout, "", "clone", "--no-checkout", "--", source, checkout); err != nil {
+		return fmt.Errorf("clone git module %s: %w", entry.Source, err)
+	}
+	if err := runGit(ctx, timeout, checkout, "checkout", "--detach", entry.Revision); err != nil {
+		return fmt.Errorf("checkout git module %s at %s: %w", entry.Source, entry.Revision, err)
+	}
+	commit, err := runGitOutput(ctx, timeout, checkout, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return fmt.Errorf("resolve git module commit %s: %w", entry.Source, err)
+	}
+	if !validGitCommit(commit) {
+		return fmt.Errorf("git module %s returned invalid commit id %q", entry.Source, commit)
+	}
+	if entry.Commit != "" && !strings.EqualFold(entry.Commit, commit) {
+		return fmt.Errorf("git module commit mismatch for %s: got %s want %s", entry.Source, commit, entry.Commit)
+	}
+	if entry.Checksum != "" && entry.Checksum != "git:"+commit {
+		return fmt.Errorf("git module checksum mismatch for %s: got git:%s want %s", entry.Source, commit, entry.Checksum)
+	}
+	if err := verifyGitModule(checkout, LockEntry{Source: entry.Source, Commit: commit, Checksum: "git:" + commit}); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	if err := os.Rename(checkout, dst); err != nil {
+		return err
+	}
+	entry.Commit = commit
+	entry.Checksum = "git:" + commit
+	entry.Extracted = dst
+	return nil
+}
+
+func validGitCommit(commit string) bool {
+	if len(commit) != 40 && len(commit) != 64 {
+		return false
+	}
+	for _, r := range commit {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyGitModule(path string, entry LockEntry) error {
+	if !validGitCommit(entry.Commit) {
+		return fmt.Errorf("git module %q has no pinned commit in lockfile", entry.Source)
+	}
+	commit, err := runGitOutput(context.Background(), DefaultFetchTimeout, path, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return fmt.Errorf("verify git module %s: %w", entry.Source, err)
+	}
+	if !strings.EqualFold(commit, entry.Commit) {
+		return fmt.Errorf("git module commit mismatch for %s: got %s want %s", entry.Source, commit, entry.Commit)
+	}
+	if entry.Checksum != "" && !strings.EqualFold(entry.Checksum, "git:"+commit) {
+		return fmt.Errorf("git module checksum mismatch for %s: got git:%s want %s", entry.Source, commit, entry.Checksum)
+	}
+	status, err := runGitOutput(context.Background(), DefaultFetchTimeout, path, "status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("verify git module worktree %s: %w", entry.Source, err)
+	}
+	if status != "" {
+		return fmt.Errorf("git module %s has a modified or untracked worktree", entry.Source)
 	}
 	return nil
 }
@@ -214,6 +355,9 @@ func VerifyModules(lockfile string, opts *ModuleVerifyOptions) []Diagnostic {
 	var diags []Diagnostic
 	for _, entry := range lock.Modules {
 		if entry.Kind == "local" {
+			if entry.Resolved != "" && !filepath.IsAbs(entry.Resolved) {
+				entry.Resolved = filepath.Join(filepath.Dir(lockfile), entry.Resolved)
+			}
 			if err := VerifyLockEntry(entry); err != nil {
 				diags = append(diags, Diagnostic{Severity: "error", Message: err.Error()})
 			}
@@ -222,6 +366,12 @@ func VerifyModules(lockfile string, opts *ModuleVerifyOptions) []Diagnostic {
 		extracted := entry.Extracted
 		if extracted == "" {
 			extracted = filepath.Join(cacheDir, cacheKey(entry.Source))
+		}
+		if entry.Kind == "git" {
+			if err := verifyGitModule(extracted, entry); err != nil {
+				diags = append(diags, Diagnostic{Severity: "error", Message: err.Error()})
+			}
+			continue
 		}
 		if _, err := os.Stat(extracted); err != nil {
 			diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("module %q not fetched: %v", entry.Source, err)})

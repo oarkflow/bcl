@@ -1,0 +1,10 @@
+project "credit-risk-quickstart" {
+  version "1"
+  name "credit-risk-quickstart"
+  default_entrypoint "main.bcl"
+  entrypoints ["main.bcl"]
+  schema_dirs ["schemas"]
+  scenario_dirs ["scenarios"]
+  dataset_dirs ["data"]
+  lockfile "bcl.lock"
+}

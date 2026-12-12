@@ -434,7 +434,11 @@ func (c *compiler) checkLock(source, baseDir string, sp Span) *Diagnostic {
 		if locked == nil {
 			return &Diagnostic{Severity: "error", Message: fmt.Sprintf("missing lock entry for %q", entry.Source), Span: sp}
 		}
-		if err := VerifyLockEntry(*locked); err != nil {
+		lockedCopy := *locked
+		if lockedCopy.Kind == "local" && lockedCopy.Resolved != "" && !filepath.IsAbs(lockedCopy.Resolved) {
+			lockedCopy.Resolved = filepath.Join(baseDir, lockedCopy.Resolved)
+		}
+		if err := VerifyLockEntry(lockedCopy); err != nil {
 			return &Diagnostic{Severity: "error", Message: err.Error(), Span: sp}
 		}
 	}

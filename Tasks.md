@@ -125,3 +125,19 @@ Create a root-level `Tasks.md` and implement the roadmap one feature at a time. 
 - `Requirements.md` is not currently present at repo root, so the roadmap is based on the current code and examples.
 - Implementation proceeds sequentially, completing and testing one feature slice before starting the next.
 - The first code change after `Tasks.md` is P0 pattern matching.
+
+## Feature-Rich Product Roadmap Delivery
+
+- [x] Add CI-focused `bcl decision eval`, `batch`, `compare`, `gates`, and `counterfactual` workflows with stable versioned JSON output.
+- [x] Add `bcl.project`, workspace defaults, `bcl project init|validate|test`, schema directories, dataset roots, and scenario discovery.
+- [x] Fetch Git modules at pinned revisions with host controls, cache verification, and integrity checks.
+- [x] Add atomic `DecisionService` reloads, bounded HTTP evaluation/batch/explain endpoints, readiness, and OpenAPI output.
+- [x] Add the local-first browser authoring workspace with source-preserving edits, tests, explanations, coverage, gates, and candidate comparison.
+- [x] Add Ed25519 signed source bundles and `bcl release keygen|pack|verify|unpack`.
+- [x] Add an optional release control plane with replaceable storage and identity, approvals, audit, shadow/canary, promotion, rollback, and PostgreSQL reference storage.
+- [x] Add Python and TypeScript HTTP clients and optional telemetry/action-handler interfaces.
+- [ ] Deploy and operate a managed hosted service, including tenant provisioning, operational infrastructure, and production identity integration.
+
+The codebase delivers reusable self-hosted and managed-service components. A
+managed deployment still requires an operator to provision and run its hosted
+infrastructure; no cloud vendor was selected in the roadmap.

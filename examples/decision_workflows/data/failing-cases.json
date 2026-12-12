@@ -1,0 +1,7 @@
+[
+  {
+    "id": "wrong-expectation",
+    "input": {"applicant": {"age": 32, "score": 650}},
+    "expect": {"effect": "allow"}
+  }
+]

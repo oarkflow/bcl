@@ -1,0 +1,65 @@
+module "credit-risk-quickstart" {
+  version "1"
+  environment "example"
+
+  decision_schema "credit_access" {
+    effects [allow, deny]
+    default deny
+    strategy first_match
+  }
+
+  decision_table "credit_access" {
+    default deny
+    hit_policy first
+
+    row "deny-low-score" {
+      priority 20
+      when { applicant.score < 700 }
+      then { decision deny }
+      reason "credit score is below the minimum"
+    }
+
+    row "approve-prime" {
+      priority 10
+      when {
+        applicant.age >= 18
+        applicant.score >= 700
+      }
+      then { decision allow }
+      reason "applicant meets the age and credit score thresholds"
+    }
+  }
+
+  dataset "smoke" {
+    record "prime" { applicant.age 32 applicant.score 780 }
+    record "below-threshold" { applicant.age 32 applicant.score 650 }
+  }
+
+  gate "credit-access-smoke" {
+    bundle "credit_access_bundle"
+    decision "credit_access"
+    dataset "smoke"
+    min_pass_rate 1.0
+    no_default_only true
+    required_rules ["deny-low-score", "approve-prime"]
+  }
+
+  gate "rejected-gate-example" {
+    bundle "rejected_demo_bundle"
+    decision "credit_access"
+    dataset "smoke"
+    min_pass_rate 1.0
+    no_default_only true
+    required_rules ["rule-that-does-not-exist"]
+  }
+
+  decision_bundle "credit_access_bundle" {
+    decisions ["credit_access"]
+    datasets ["smoke"]
+  }
+
+  decision_bundle "rejected_demo_bundle" {
+    decisions ["credit_access"]
+    datasets ["smoke"]
+  }
+}

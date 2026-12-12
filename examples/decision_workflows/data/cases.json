@@ -1,0 +1,12 @@
+[
+  {
+    "id": "prime-applicant",
+    "input": {"applicant": {"age": 32, "score": 780}},
+    "expect": {"effect": "allow", "allowed": true}
+  },
+  {
+    "id": "below-threshold",
+    "input": {"applicant": {"age": 32, "score": 650}},
+    "expect": {"effect": "deny", "allowed": false}
+  }
+]

@@ -527,6 +527,24 @@ func runGit(ctx context.Context, timeout time.Duration, dir string, args ...stri
 	return nil
 }
 
+func runGitOutput(ctx context.Context, timeout time.Duration, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if dir != "" {
+		args = append([]string{"-C", dir}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "GCM_INTERACTIVE=never")
+	output, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("git %s timed out after %s", args[0], timeout)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
 // validateGitSource rejects a source git would read as something other than a
 // repository. A leading "-" becomes a flag - "--upload-pack=<cmd>" runs <cmd> -
 // and the ext:: and fd:: transports execute a command by design.

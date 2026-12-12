@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BCL Studio</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.45 system-ui, sans-serif; }
+    body { margin: 0; display: grid; grid-template-rows: auto 1fr; height: 100vh; }
+    header { padding: 12px 18px; border-bottom: 1px solid #8886; display: flex; align-items: center; gap: 12px; }
+    header strong { font-size: 18px; margin-right: auto; }
+    main { display: grid; grid-template-columns: 230px minmax(360px, 1.2fr) minmax(300px, .8fr); min-height: 0; }
+    aside, section { padding: 14px; overflow: auto; border-right: 1px solid #8886; }
+    aside { display: flex; flex-direction: column; gap: 8px; }
+    .files { display: grid; gap: 4px; }
+    .file { text-align: left; overflow-wrap: anywhere; }
+    textarea, input, select { box-sizing: border-box; width: 100%; padding: 8px; font: inherit; }
+    #source { height: calc(100% - 100px); min-height: 320px; font: 13px/1.5 ui-monospace, monospace; white-space: pre; }
+    #input { height: 160px; font: 13px/1.5 ui-monospace, monospace; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #8882; padding: 10px; border-radius: 6px; }
+    button { padding: 7px 10px; cursor: pointer; }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+    .hint { opacity: .72; font-size: 12px; }
+    @media (max-width: 900px) { main { grid-template-columns: 180px 1fr; } main section:last-child { grid-column: 1 / -1; } }
+  </style>
+</head>
+<body>
+  <header><strong>BCL Studio</strong><span id="status" class="hint">Loading workspace…</span><button id="refresh">Refresh files</button></header>
+  <main>
+    <aside>
+      <label for="files">Workspace files</label>
+      <div id="files" class="files"></div>
+      <p class="hint">Source edits are saved byte for byte. Validation is advisory so incomplete edits can be saved.</p>
+    </aside>
+    <section>
+      <label for="source">BCL source</label>
+      <div class="actions"><button id="validate">Validate</button><button id="save">Save source</button></div>
+      <textarea id="source" spellcheck="false" autocomplete="off"></textarea>
+    </section>
+    <section>
+      <label for="decision">Decision ID</label><input id="decision" value="">
+      <label for="input">Input JSON</label><textarea id="input" spellcheck="false">{}</textarea>
+      <div class="actions">
+        <button id="evaluate">Evaluate</button><button id="explain">Explain</button>
+        <button id="coverage">Coverage</button><button id="gates">Gates</button>
+        <button id="tests">Project tests</button>
+      </div>
+      <label for="dataset">Dataset ID (coverage)</label><input id="dataset" value="">
+      <label for="bundle">Bundle ID (gates, optional)</label><input id="bundle" value="">
+      <label for="base">Baseline file (compare)</label><input id="base" value="">
+      <div class="actions"><button id="compare">Compare with baseline</button></div>
+      <pre id="result" aria-live="polite"></pre>
+    </section>
+  </main>
+<script>
+const $ = id => document.getElementById(id);
+let selected = '';
+async function api(path, options = {}) {
+  const response = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error?.message || `HTTP ${response.status}`);
+  return value;
+}
+function show(value) { $('result').textContent = JSON.stringify(value, null, 2); }
+function content() { return $('source').value; }
+function chosen() { if (!selected) throw new Error('Choose a workspace file first'); return selected; }
+async function refresh() {
+  const value = await api('/api/files');
+  $('files').replaceChildren(...value.files.map(path => {
+    const button = document.createElement('button'); button.className = 'file'; button.textContent = path;
+    button.onclick = () => openFile(path); return button;
+  }));
+  $('status').textContent = `${value.files.length} files`;
+}
+async function openFile(path) {
+  const value = await api(`/api/file?path=${encodeURIComponent(path)}`);
+  selected = path; $('source').value = value.content; $('status').textContent = path;
+  try { const decisions = await api(`/api/decisions?path=${encodeURIComponent(path)}`); if (decisions.decisions.length && !$('decision').value) $('decision').value = decisions.decisions[0]; } catch (_) {}
+}
+async function action(fn) { try { show(await fn()); } catch (error) { show({ error: error.message }); } }
+$('refresh').onclick = () => action(refresh);
+$('validate').onclick = () => action(() => api('/api/validate', { method: 'POST', body: JSON.stringify({ path: chosen(), content: content() }) }));
+$('save').onclick = () => action(async () => { const value = await api(`/api/file?path=${encodeURIComponent(chosen())}`, { method: 'PUT', body: JSON.stringify({ content: content() }) }); $('status').textContent = `${selected} saved`; return value; });
+$('evaluate').onclick = () => action(() => api('/api/evaluate', { method: 'POST', body: JSON.stringify({ path: chosen(), content: content(), decision: $('decision').value, input: JSON.parse($('input').value) }) }));
+$('explain').onclick = () => action(() => api('/api/evaluate', { method: 'POST', body: JSON.stringify({ path: chosen(), content: content(), decision: $('decision').value, input: JSON.parse($('input').value), explain: true, counterfactuals: true }) }));
+$('coverage').onclick = () => action(() => api('/api/coverage', { method: 'POST', body: JSON.stringify({ path: chosen(), content: content(), decision: $('decision').value, dataset: $('dataset').value }) }));
+$('gates').onclick = () => action(() => api('/api/gates', { method: 'POST', body: JSON.stringify({ path: chosen(), content: content(), bundle: $('bundle').value }) }));
+$('compare').onclick = () => action(() => api('/api/compare', { method: 'POST', body: JSON.stringify({ path: chosen(), content: content(), base_path: $('base').value, decision: $('decision').value, dataset: $('dataset').value }) }));
+$('tests').onclick = () => action(() => api('/api/project/test', { method: 'POST', body: '{}' }));
+refresh().then(() => { const first = $('files').querySelector('button'); if (first) first.click(); }).catch(error => { $('status').textContent = error.message; });
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "prime applicant is approved",
+  "decision": "credit_access",
+  "input": {"applicant": {"age": 32, "score": 780}},
+  "expect": {"effect": "allow", "allowed": true}
+}

@@ -3656,13 +3656,22 @@ func appendDecisionBatchCase(report *DecisionBatchReport, program *DecisionProgr
 }
 
 func EvaluateDecisionDataset(program *DecisionProgram, decisionID, datasetID string, opts *Options) (*DecisionBatchReport, error) {
+	return EvaluateDecisionDatasetContext(context.Background(), program, decisionID, datasetID, opts)
+}
+
+// EvaluateDecisionDatasetContext evaluates a declared dataset while allowing
+// adapters to observe request cancellation. EvaluateDecisionDataset remains
+// available for callers that do not have a request context.
+func EvaluateDecisionDatasetContext(ctx context.Context, program *DecisionProgram, decisionID, datasetID string, opts *Options) (*DecisionBatchReport, error) {
 	if program == nil {
 		return nil, fmt.Errorf("nil decision program")
 	}
 	if decisionID == "" {
 		return nil, fmt.Errorf("missing decision id")
 	}
-	ctx := context.Background()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	it, err := OpenDecisionDataset(ctx, program, datasetID, opts)
 	if err != nil {
 		return nil, err
@@ -3781,6 +3790,12 @@ func CompareDecisionBatch(base, candidate *DecisionProgram, decisionID string, c
 }
 
 func CompareDecisionDataset(base, candidate *DecisionProgram, decisionID, datasetID string, opts *Options) (*DecisionCompareReport, error) {
+	return CompareDecisionDatasetContext(context.Background(), base, candidate, decisionID, datasetID, opts)
+}
+
+// CompareDecisionDatasetContext reads cases through the base or candidate
+// dataset adapter and evaluates both versions with the supplied context.
+func CompareDecisionDatasetContext(ctx context.Context, base, candidate *DecisionProgram, decisionID, datasetID string, opts *Options) (*DecisionCompareReport, error) {
 	if base == nil {
 		return nil, fmt.Errorf("nil base decision program")
 	}
@@ -3788,7 +3803,9 @@ func CompareDecisionDataset(base, candidate *DecisionProgram, decisionID, datase
 	if base.Datasets[datasetID] == nil && candidate != nil {
 		sourceProgram = candidate
 	}
-	ctx := context.Background()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	it, err := OpenDecisionDataset(ctx, sourceProgram, datasetID, opts)
 	if err != nil {
 		return nil, err

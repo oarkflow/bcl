@@ -84,12 +84,72 @@ encoding, filesystem and network reach are each off or bounded by default. See
 | `bcl explain [-input in.json] <file>` | Why the document resolves the way it does |
 | `bcl simulate -input in.json <file>` | Evaluate against sample input |
 | `bcl test [-json] <file>` | Run `test` blocks |
+| `bcl decision eval\|batch\|compare\|gates\|counterfactual` | Evaluate decisions in a readable or versioned JSON CI workflow |
+| `bcl project init\|validate\|test` | Create and check a `bcl.project` workspace |
+| `bcl serve [-addr 127.0.0.1:8080] <file\|project>` | Serve bounded HTTP decision, batch, and explain endpoints |
+| `bcl studio [-root .]` | Open the local browser authoring workspace (loopback only) |
+| `bcl release keygen\|pack\|verify\|unpack` | Sign, verify, and extract portable source bundles |
 | `bcl export [-format json\|yaml] [-fields …] [-redact …] <file>` | Export with field selection and redaction |
 | `bcl codegen [-package p] <file>` | Generate Go types |
 | `bcl docs <file>` | Generate documentation |
 | `bcl domain <dir>` | Compile a directory as one domain |
 | `bcl migrate [-version 1.0] <file>` | Rewrite a document for a target BCL version |
 | `bcl modules lock\|fetch\|verify` | Module lockfile operations |
+
+Decision commands return success for either an `allow` or `deny`. Batch cases
+with failed expectations, rejected gates, and comparisons with
+`--fail-on-change` return a nonzero status for CI. JSON output has a stable
+`schema_version` envelope. Each subcommand prints its accepted flags in its usage text.
+
+For a complete runnable CLI and HTTP walkthrough, start with
+[`examples/decision_workflows`](examples/decision_workflows/README.md). It
+includes a project manifest, source policies, passing scenarios, batch cases,
+a changed candidate, a release gate, and copyable `curl` requests.
+
+### Workspaces and service
+
+`bcl project init` creates a `bcl.project`, starter entrypoint, and lockfile.
+The manifest can select entrypoints, a default profile, schema directories,
+dataset roots, and scenario directories. `bcl project validate` compiles the
+workspace; `bcl project test` runs its JSON/YAML scenarios. Commands that accept
+a source file also discover the nearest workspace and use its defaults.
+
+`bcl serve` listens on `127.0.0.1:8080` by default. It serves `/healthz`,
+`/readyz`, `/openapi.json`, `/v1/decisions`, and per-decision evaluate, explain,
+and batch endpoints. Requests are size bounded and inputs are not logged.
+Pass `-addr` explicitly when you need a different bind address, and put remote
+deployments behind your own authentication and TLS middleware.
+
+`bcl studio` serves a local-first browser workspace for source editing,
+validation, evaluation, explanations, coverage, gate results, scenario tests,
+and candidate comparisons. It binds to loopback, edits BCL and schema source
+files directly, and saves the original text so comments and declaration order
+remain intact.
+
+### Releases and governance
+
+Generate an Ed25519 key pair once, keep the private key outside the repository,
+then build and verify a signed release:
+
+```sh
+bcl release keygen -private release.key -public release.pub
+bcl release pack -key release.key -out release.json ./my-project
+bcl release verify -key release.pub release.json
+bcl release unpack -key release.pub -to ./verified-source release.json
+```
+
+Release bundles include BCL source, schemas, `bcl.project`, and the lockfile;
+fetched module caches and dataset contents are not embedded. Bundle verification
+requires an explicitly trusted public key.
+
+The optional `controlplane` package provides signed candidate submission,
+separate approvals, audit events, shadow comparisons, canary routing,
+promotion, and rollback. Its storage and identity are interfaces. It includes
+an in-memory store for local use and a `database/sql` PostgreSQL store and
+schema for hosted or self-hosted deployments; applications supply their
+PostgreSQL driver and identity provider. See
+[`controlplane/README.md`](controlplane/README.md). Python and TypeScript
+clients for the decision HTTP API are in [`sdk`](sdk).
 
 ## Editor support
 

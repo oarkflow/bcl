@@ -1,0 +1,32 @@
+module "credit-risk-quickstart-candidate" {
+  version "1"
+  environment "candidate"
+
+  decision_schema "credit_access" {
+    effects [allow, deny]
+    default deny
+    strategy first_match
+  }
+
+  decision_table "credit_access" {
+    default deny
+    hit_policy first
+
+    row "deny-low-score" {
+      priority 20
+      when { applicant.score < 750 }
+      then { decision deny }
+      reason "credit score is below the revised minimum"
+    }
+
+    row "approve-prime" {
+      priority 10
+      when {
+        applicant.age >= 18
+        applicant.score >= 750
+      }
+      then { decision allow }
+      reason "applicant meets the age and revised credit score thresholds"
+    }
+  }
+}
