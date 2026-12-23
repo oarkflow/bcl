@@ -6,6 +6,17 @@ semantic versioning once a first tagged release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- `env("X", "default") + "/path"` (and `context()`/`session()`) inside an
+  expression now resolves like the bare-assignment call, capability check
+  included. It previously fell through to the unknown-function `$call`
+  marker, whose args slice aliased the VM operand stack; the VM overwrote
+  that slot with the marker itself, making it cyclic, and stringifying it
+  recursed in `fmt` until the goroutine stack overflowed. Unknown-function
+  markers and host-function arguments are now copied off the VM stack, and
+  `+` rejects composite operands instead of formatting them.
+
 ### Added
 
 - Repository packaging: MIT license, contributing guide, ignore rules, and a

@@ -528,6 +528,10 @@ func evalOptionsFrom(opts *Options, vars map[string]any) *EvalOptions {
 		eopts.AllowHash = opts.AllowHash
 		eopts.AllowEncoding = opts.AllowEncoding
 		eopts.AllowTime = opts.AllowTime
+		eopts.AllowEnv = opts.AllowEnv
+		eopts.Env = opts.Env
+		eopts.Context = opts.Context
+		eopts.Session = opts.Session
 		eopts.Functions = opts.EvalFunctions
 		eopts.Now = opts.Now
 	}
@@ -549,6 +553,10 @@ func pooledEvalOptions(opts *Options, vars map[string]any) *EvalOptions {
 		eopts.AllowHash = opts.AllowHash
 		eopts.AllowEncoding = opts.AllowEncoding
 		eopts.AllowTime = opts.AllowTime
+		eopts.AllowEnv = opts.AllowEnv
+		eopts.Env = opts.Env
+		eopts.Context = opts.Context
+		eopts.Session = opts.Session
 		eopts.Functions = opts.EvalFunctions
 		eopts.Now = opts.Now
 	}

@@ -117,7 +117,7 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	c.outValue.Body = make(map[string]any, topCap)
 	c.outValue.Blocks = make([]map[string]any, 0, topCap)
 	c.out = &c.outValue
-	c.evalOpts = EvalOptions{AllowEncoding: opts.AllowEncoding, AllowHash: opts.AllowHash, AllowTime: opts.AllowTime, Functions: opts.EvalFunctions, Now: opts.Now}
+	c.evalOpts = EvalOptions{AllowEncoding: opts.AllowEncoding, AllowHash: opts.AllowHash, AllowTime: opts.AllowTime, Functions: opts.EvalFunctions, Now: opts.Now, AllowEnv: opts.AllowEnv, Env: opts.Env, Context: opts.Context, Session: opts.Session}
 	c.scopes = c.scopeBuf[:0]
 	c.litArena = c.litBuf[:0]
 	c.constList = c.constBuf[:0]

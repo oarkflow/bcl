@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -40,6 +41,15 @@ type EvalOptions struct {
 	Variables map[string]any
 	Functions map[string]EvalFunction
 	Now       func() time.Time
+	// AllowEnv gates env()/env.*() calls inside expressions, matching the
+	// capability check Compile applies to a bare env() assignment. Env is
+	// the lookup used when AllowEnv is set; nil means os.LookupEnv.
+	AllowEnv bool
+	Env      func(string) (string, bool)
+	// Context and Session back context()/session() calls inside
+	// expressions, mirroring Compile's Options.Context/Session.
+	Context map[string]any
+	Session map[string]any
 }
 
 type EvalFunction func(args []any, opts *EvalOptions) (any, error)
@@ -3111,6 +3121,12 @@ var builtinCallNames = map[string]bool{
 	"in": true, "not_in": true,
 	"filter": true, "map": true, "sort_by": true, "find": true,
 	"any": true, "all": true, "count": true, "reduce": true,
+	"env": true, "env.string": true, "env.required": true, "env.int": true,
+	"env.bool": true, "env.float": true, "env.duration": true, "env.bytes": true, "env.list": true,
+	"context": true, "context.string": true, "context.required": true, "context.int": true,
+	"context.bool": true, "context.float": true, "context.duration": true, "context.bytes": true, "context.list": true,
+	"session": true, "session.string": true, "session.required": true, "session.int": true,
+	"session.bool": true, "session.float": true, "session.duration": true, "session.bytes": true, "session.list": true,
 }
 
 // isKnownFunctionName reports whether name is callable without error: either
@@ -3127,9 +3143,28 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 	if opts == nil {
 		opts = defaultEvalOptions()
 	}
+	// env()/context()/session() inside an expression (env("X") + "/path")
+	// resolve exactly like the bare-assignment call Compile handles,
+	// capability check included, instead of falling through to the
+	// unknown-function $call marker.
+	switch name {
+	case "env", "env.string", "env.required", "env.int", "env.bool", "env.float", "env.duration", "env.bytes", "env.list":
+		return evalEnvCall(name, args, opts)
+	case "context", "context.string", "context.required", "context.int", "context.bool", "context.float", "context.duration", "context.bytes", "context.list":
+		return evalScopeCall("context", name, args, opts.Context)
+	case "session", "session.string", "session.required", "session.int", "session.bool", "session.float", "session.duration", "session.bytes", "session.list":
+		return evalScopeCall("session", name, args, opts.Session)
+	}
 	if opts.Functions != nil {
 		if fn := opts.Functions[name]; fn != nil {
-			return fn(args, opts)
+			// The VM passes a slice of its operand stack, which it
+			// overwrites with the call result; a host function that
+			// retains args must not observe that mutation (it made
+			// the retained slice cyclic). Builtins below never
+			// retain args, so they keep the zero-copy path.
+			copied := make([]any, len(args))
+			copy(copied, args)
+			return fn(copied, opts)
 		}
 	}
 	switch name {
@@ -3944,7 +3979,129 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		if len(args) == 1 {
 			return args[0], nil
 		}
-		return map[string]any{"$call": name, "args": args}, nil
+		// Copy: args may alias the VM operand stack, whose first slot
+		// is overwritten with this very map, making it self-referential
+		// (any later fmt/JSON walk then recurses until stack overflow).
+		copied := make([]any, len(args))
+		copy(copied, args)
+		return map[string]any{"$call": name, "args": copied}, nil
+	}
+}
+
+// evalEnvCall mirrors compiler.envCall for env() used inside an expression.
+func evalEnvCall(name string, args []any, opts *EvalOptions) (any, error) {
+	if !opts.AllowEnv {
+		return nil, fmt.Errorf("env function requires AllowEnv capability")
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("env call requires a key")
+	}
+	key, _ := args[0].(string)
+	lookupEnv := opts.Env
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	val, ok := lookupEnv(key)
+	if !ok {
+		if name == "env.required" {
+			return nil, fmt.Errorf("required env %q is not set", key)
+		}
+		if len(args) > 1 {
+			return args[1], nil
+		}
+		return "", nil
+	}
+	switch name {
+	case "env.int":
+		if i, err := convert.ToInt64(val); err == nil {
+			return i, nil
+		}
+		return int64(0), nil
+	case "env.bool":
+		if b, err := convert.ToBool(val); err == nil {
+			return b, nil
+		}
+		return false, nil
+	case "env.float":
+		if f, err := convert.ToFloat64(val); err == nil {
+			return f, nil
+		}
+		return float64(0), nil
+	case "env.list":
+		sep := ","
+		if len(args) > 1 {
+			if s, ok := args[1].(string); ok {
+				sep = s
+			}
+		}
+		return strings.Split(val, sep), nil
+	case "env.duration":
+		return map[string]any{"$duration": val}, nil
+	case "env.bytes":
+		return map[string]any{"$bytes": val}, nil
+	default:
+		return val, nil
+	}
+}
+
+// evalScopeCall mirrors compiler.scopeCall for context()/session() used
+// inside an expression.
+func evalScopeCall(scopeName, name string, args []any, scope map[string]any) (any, error) {
+	if len(args) == 0 {
+		return nil, fmt.Errorf("%s call requires a key", scopeName)
+	}
+	key, _ := args[0].(string)
+	val := lookup(scope, key)
+	if val == nil {
+		if name == scopeName+".required" {
+			return nil, fmt.Errorf("required %s %q is not set", scopeName, key)
+		}
+		if len(args) > 1 {
+			return args[1], nil
+		}
+		return nil, nil
+	}
+	switch name {
+	case scopeName + ".int":
+		if i, ok := numericInt(val); ok {
+			return i, nil
+		}
+		return int64(0), nil
+	case scopeName + ".bool":
+		if b, ok := val.(bool); ok {
+			return b, nil
+		}
+		s := strings.ToLower(sprintValue(val))
+		return s == "true" || s == "1" || s == "yes", nil
+	case scopeName + ".float":
+		if f, ok := numericFloat(val); ok {
+			return f, nil
+		}
+		return float64(0), nil
+	case scopeName + ".list":
+		switch xs := val.(type) {
+		case []any:
+			return xs, nil
+		case []string:
+			out := make([]any, 0, len(xs))
+			for _, item := range xs {
+				out = append(out, item)
+			}
+			return out, nil
+		}
+		sep := ","
+		if len(args) > 1 {
+			if s, ok := args[1].(string); ok {
+				sep = s
+			}
+		}
+		return strings.Split(sprintValue(val), sep), nil
+	case scopeName + ".duration":
+		return map[string]any{"$duration": sprintValue(val)}, nil
+	case scopeName + ".bytes":
+		return map[string]any{"$bytes": sprintValue(val)}, nil
+	default:
+		return val, nil
 	}
 }
 
@@ -4104,6 +4261,17 @@ func evalLambdaBuiltin(name string, args []any) (any, error) {
 	return nil, fmt.Errorf("unknown function %q", name)
 }
 
+func isCompositeValue(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch reflect.TypeOf(v).Kind() {
+	case reflect.Map, reflect.Slice, reflect.Array:
+		return true
+	}
+	return false
+}
+
 func evalOp(op string, a, b any) (any, error) {
 	op = strings.ToLower(strings.TrimSpace(op))
 	op = strings.ReplaceAll(op, " ", "_")
@@ -4129,6 +4297,12 @@ func evalOp(op string, a, b any) (any, error) {
 			if bf, bok := num(b); bok {
 				return af + bf, nil
 			}
+		}
+		// Never fmt.Sprint a composite: a cyclic map/slice (which a
+		// host function or a $call marker can legitimately hold) would
+		// recurse until the goroutine stack overflows, unrecoverably.
+		if isCompositeValue(a) || isCompositeValue(b) {
+			return nil, fmt.Errorf("+ requires numeric or scalar values, got %T and %T", a, b)
 		}
 		return fmt.Sprint(a) + fmt.Sprint(b), nil
 	case "-":
