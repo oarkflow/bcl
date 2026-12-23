@@ -124,7 +124,24 @@ func Validate(doc *Document, opts *Options) []Diagnostic {
 }
 
 func shouldCheckBlockDuplicate(blockType string) bool {
-	return blockType != "override"
+	// "notify" blocks are event hooks keyed by event name; stage-based
+	// pipelines legitimately repeat one hook per stage.
+	return blockType != "override" && blockType != "notify"
+}
+
+// isStagePipeline reports whether a pipeline block is declared in the
+// stage-based dialect (stage/form/page/node) rather than the step/connection
+// workflow-graph dialect. Graph rules such as entrypoint do not apply to it.
+func isStagePipeline(p *Block) bool {
+	if p == nil || p.Type != "pipeline" {
+		return false
+	}
+	for _, n := range p.Body {
+		if b, ok := n.(*Block); ok && b.Type == "stage" {
+			return true
+		}
+	}
+	return false
 }
 
 func declarationChildScope(scope, kind, name, id string) string {
@@ -1785,7 +1802,7 @@ func validateWorkflowGraphs(nodes []Node, diags *[]Diagnostic) {
 		if !ok {
 			continue
 		}
-		if b.Type == "pipeline" {
+		if b.Type == "pipeline" && !isStagePipeline(b) {
 			validatePipelineGraph(b, diags)
 		}
 		validateWorkflowGraphs(b.Body, diags)
@@ -1849,6 +1866,10 @@ func validatePipelineGraph(p *Block, diags *[]Diagnostic) {
 }
 
 func validateIntegrations(nodes []Node, diags *[]Diagnostic) {
+	validateIntegrationsIn(nil, nodes, diags)
+}
+
+func validateIntegrationsIn(parent *Block, nodes []Node, diags *[]Diagnostic) {
 	for _, n := range nodes {
 		b, ok := n.(*Block)
 		if !ok {
@@ -1865,6 +1886,11 @@ func validateIntegrations(nodes []Node, diags *[]Diagnostic) {
 			validateHTTPBlock(b, diags)
 			validateProxyRedirect(b, diags)
 		case "connector", "source", "action":
+			if b.Type == "action" && parent != nil && parent.Type == "stage" {
+				// Stage actions are workflow transitions (label/outcome), not
+				// integration actions, so they carry no type.
+				break
+			}
 			if blockString(b, "type") == "" && !isActionCatalogEntry(b) {
 				*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("%s %q requires type", b.Type, b.ID), Span: b.Span})
 			}
@@ -1878,7 +1904,7 @@ func validateIntegrations(nodes []Node, diags *[]Diagnostic) {
 				*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("command %q requires structured exec", b.ID), Span: b.Span})
 			}
 		}
-		validateIntegrations(b.Body, diags)
+		validateIntegrationsIn(b, b.Body, diags)
 	}
 }
 
