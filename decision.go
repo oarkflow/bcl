@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/oarkflow/convert"
 )
@@ -43,6 +44,12 @@ type DecisionProgram struct {
 	Tests              []DecisionTest                       `json:"tests,omitempty"`
 	Diagnostics        []Diagnostic                         `json:"diagnostics,omitempty"`
 	Normalized         *Normalized                          `json:"normalized,omitempty"`
+	// Scorecards holds scorecard blocks declared in the same document
+	// (see CompileDecisionSource). Evaluate with EvaluateScorecard, or by
+	// passing the scorecard ID to EvaluateDecision.
+	Scorecards map[string]*Scorecard `json:"scorecards,omitempty"`
+
+	state *decisionProgramState
 }
 
 type DecisionDefinition struct {
@@ -81,6 +88,10 @@ type DecisionRule struct {
 	Source     string         `json:"source,omitempty"`
 	Order      int            `json:"-"`
 	Span       Span           `json:"span,omitempty"`
+
+	traceMatched string
+	traceSkipped string
+	traceError   string
 }
 
 type RankingDefinition struct {
@@ -597,7 +608,7 @@ func ExplainDecision(program *DecisionProgram, decision string, input map[string
 }
 
 func CompileDecisionFile(path string, opts *Options) (*DecisionProgram, error) {
-	doc, err := ParsePath(path)
+	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +620,7 @@ func CompileDecisionFile(path string, opts *Options) (*DecisionProgram, error) {
 	}
 	opts.ResolveImports = true
 	opts.ResolveModules = true
-	return CompileDecisionDocument(doc, opts)
+	return compileDecisionSourceNamed(path, src, opts)
 }
 
 func CompileDecisionDir(dir string, opts *Options) (*DecisionProgram, error) {
@@ -734,6 +745,7 @@ func (b *decisionBuilder) build(doc *Document, n *Normalized) *DecisionProgram {
 		RuleTemplates:      map[string]map[string]any{},
 		Governance:         map[string]any{},
 		Normalized:         n,
+		Scorecards:         map[string]*Scorecard{},
 	}
 	b.collectConsts(doc.Items)
 	b.collectRuleTemplates(doc.Items)
@@ -752,7 +764,17 @@ func (b *decisionBuilder) build(doc *Document, n *Normalized) *DecisionProgram {
 	for k, v := range b.constVals {
 		prog.Constants[k] = v
 	}
+	b.collectDocumentScope(prog, doc.Items)
 	b.walk(prog, doc.Items, "")
+	astCards, cardDiags := compileScorecardsFromDocument(doc)
+	b.diags = append(b.diags, cardDiags...)
+	for _, card := range astCards {
+		if _, dup := prog.Scorecards[card.ID]; dup {
+			b.diags = append(b.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate scorecard %q", card.ID)})
+			continue
+		}
+		prog.Scorecards[card.ID] = card
+	}
 	b.collectSchemas(prog, doc.Items)
 	b.applyContracts(prog)
 	sort.Strings(prog.Modules)
@@ -768,7 +790,20 @@ func (b *decisionBuilder) build(doc *Document, n *Normalized) *DecisionProgram {
 	for _, def := range prog.Decisions {
 		def.usesCall = decisionUsesCall(def)
 		def.usesCallComputed = true
+		for i := range def.Rules {
+			def.Rules[i].traceMatched = def.Rules[i].ID + ": matched"
+			def.Rules[i].traceSkipped = def.Rules[i].ID + ": condition false"
+			def.Rules[i].traceError = def.Rules[i].ID + ": condition error"
+		}
 	}
+	for _, ranking := range prog.Rankings {
+		for i := range ranking.Rules {
+			ranking.Rules[i].traceMatched = ranking.Rules[i].ID + ": matched"
+			ranking.Rules[i].traceSkipped = ranking.Rules[i].ID + ": condition false"
+			ranking.Rules[i].traceError = ranking.Rules[i].ID + ": condition error"
+		}
+	}
+	prog.ensureState().precompileConditions(prog)
 	prog.Hash = DecisionProgramHash(prog)
 	return prog
 }
@@ -2066,6 +2101,9 @@ func evaluateDecisionIntoContextInternal(ctx context.Context, program *DecisionP
 	}
 	def := program.Decisions[decision]
 	if def == nil {
+		if card := program.Scorecards[decision]; card != nil {
+			return evaluateScorecardInto(program, card, decision, input, opts, evalOpts, result)
+		}
 		return fmt.Errorf("unknown decision %q", decision)
 	}
 	for _, id := range stack {
@@ -2124,11 +2162,11 @@ func evaluateDecisionIntoContextInternal(ctx context.Context, program *DecisionP
 		ok := true
 		if rule.Condition != nil {
 			var err error
-			ok, err = evalNormalizedCondition(rule.Condition, vars, conditionOpts)
+			ok, err = evalNormalizedConditionCached(rule.Condition, vars, conditionOpts, program.state)
 			if err != nil {
 				result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: rule.Span})
 				if explain {
-					result.Trace = append(result.Trace, rule.ID+": condition error")
+					result.Trace = append(result.Trace, rule.traceErrorOr())
 					result.Explain = append(result.Explain, DecisionTrace{RuleID: rule.ID, Source: rule.Source, Phase: rule.Phase, Status: "error", Priority: rule.Priority, Message: err.Error()})
 				}
 				continue
@@ -2137,13 +2175,13 @@ func evaluateDecisionIntoContextInternal(ctx context.Context, program *DecisionP
 		result.Evaluated++
 		if !ok {
 			if explain {
-				result.Trace = append(result.Trace, rule.ID+": condition false")
-				result.Explain = append(result.Explain, DecisionTrace{RuleID: rule.ID, Source: rule.Source, Phase: rule.Phase, Status: "skipped", Priority: rule.Priority, ConditionResult: boolPtr(false), Message: explainConditionFailure(rule.Condition, vars, conditionOpts)})
+				result.Trace = append(result.Trace, rule.traceSkippedOr())
+				result.Explain = append(result.Explain, DecisionTrace{RuleID: rule.ID, Source: rule.Source, Phase: rule.Phase, Status: "skipped", Priority: rule.Priority, ConditionResult: boolPtr(false), Message: explainConditionFailure(rule.Condition, vars, conditionOpts, program.state)})
 			}
 			continue
 		}
 		if explain {
-			result.Trace = append(result.Trace, rule.ID+": matched")
+			result.Trace = append(result.Trace, rule.traceMatchedOr())
 			result.Explain = append(result.Explain, DecisionTrace{RuleID: rule.ID, Source: rule.Source, Phase: rule.Phase, Status: "matched", Effect: rule.Effect, Reason: rule.Reason, ReasonCode: rule.ReasonCode, Tags: rule.Tags, Priority: rule.Priority, ConditionResult: boolPtr(true)})
 		}
 		if rule.Source == "rule_set" || rule.Effect == "" && rule.Then != nil {
@@ -2219,12 +2257,12 @@ func decisionPhaseIndex(phase string) int {
 	}
 }
 
-func explainConditionFailure(condition map[string]any, vars map[string]any, opts *Options) string {
+func explainConditionFailure(condition map[string]any, vars map[string]any, opts *Options, state *decisionProgramState) string {
 	if len(condition) == 0 {
 		return "condition false"
 	}
 	if expr := scalarString(condition["expr"]); expr != "" {
-		if detail := explainExpressionFailure(expr, vars, opts); detail != "" {
+		if detail := explainExpressionFailure(expr, vars, opts, state); detail != "" {
 			return detail
 		}
 		return "condition false: " + expr
@@ -2237,7 +2275,7 @@ func explainConditionFailure(condition map[string]any, vars map[string]any, opts
 			child, _ := raw.(map[string]any)
 			ok, err := evalNormalizedCondition(child, vars, opts)
 			if err == nil && !ok {
-				return explainConditionFailure(child, vars, opts)
+				return explainConditionFailure(child, vars, opts, state)
 			}
 		}
 	case "any":
@@ -2250,66 +2288,186 @@ func explainConditionFailure(condition map[string]any, vars map[string]any, opts
 	return "condition false"
 }
 
-func explainExpressionFailure(expr string, vars map[string]any, opts *Options) string {
-	exprLower := strings.ToLower(expr)
-	for _, op := range []string{
-		" not_in ", " not in ",
-		" not_between ", " not between ",
-		" between ",
-		" not_like ", " not like ",
-		" like ",
-		" not_ilike ", " not ilike ",
-		" ilike ",
-		" not_matches ", " not matches ",
-		" matches ",
-		" not_contains ", " not contains ",
-		" contains ",
-		" not_has_any ", " not has_any ",
-		" has_any ",
-		" not_has_all ", " not has_all ",
-		" has_all ",
-		" not_has ", " not has ",
-		" has ",
-		" not_starts_with ", " not starts_with ", " not_startswith ",
-		" starts_with ", " startswith ",
-		" not_ends_with ", " not ends_with ", " not_endswith ",
-		" ends_with ", " endswith ",
-		" is not ", " is_not ",
-		" is ",
-		" equals ", " not_equals ",
-		" greater_or_equal ", " less_or_equal ",
-		" greater_than ", " less_than ",
-		" == ", " != ", " >= ", " <= ", " > ", " < ",
-		" in ",
-	} {
+var explainExprOps = []string{
+	" not_in ", " not in ",
+	" not_between ", " not between ",
+	" between ",
+	" not_like ", " not like ",
+	" like ",
+	" not_ilike ", " not ilike ",
+	" ilike ",
+	" not_matches ", " not matches ",
+	" matches ",
+	" not_contains ", " not contains ",
+	" contains ",
+	" not_has_any ", " not has_any ",
+	" has_any ",
+	" not_has_all ", " not has_all ",
+	" has_all ",
+	" not_has ", " not has ",
+	" has ",
+	" not_starts_with ", " not starts_with ", " not_startswith ",
+	" starts_with ", " startswith ",
+	" not_ends_with ", " not ends_with ", " not_endswith ",
+	" ends_with ", " endswith ",
+	" is not ", " is_not ",
+	" is ",
+	" equals ", " not_equals ",
+	" greater_or_equal ", " less_or_equal ",
+	" greater_than ", " less_than ",
+	" == ", " != ", " >= ", " <= ", " > ", " < ",
+	" in ",
+}
+
+// explainOperand evaluates one explain operand: simple operands resolve
+// directly; anything else uses the program-cached compiled program (or the
+// global expression cache) with pooled options. No closure, no per-rule
+// EvalOptions allocation.
+func explainOperand(raw string, vars map[string]any, opts *Options, state *decisionProgramState) (any, error) {
+	if v, ok := simpleExprOperand(raw, vars); ok {
+		return v, nil
+	}
+	if prog := state.compiledCondition(raw); prog != nil {
+		if prog.scalar {
+			return prog.evalVMScalar(vars, 0)
+		}
+		eopts := pooledEvalOptions(opts, vars)
+		v, err := prog.Eval(vars, eopts)
+		releaseEvalOptions(eopts)
+		return v, err
+	}
+	eopts := pooledEvalOptions(opts, vars)
+	v, err := EvalExpr(raw, eopts)
+	releaseEvalOptions(eopts)
+	return v, err
+}
+
+// appendExplainValue formats a value the way fmt %v did for the scalar
+// types explain messages carry, without Sprintf's allocations.
+func appendExplainValue(dst []byte, v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return append(dst, "<nil>"...)
+	case string:
+		return append(dst, x...)
+	case bool:
+		return strconv.AppendBool(dst, x)
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10)
+	case int64:
+		return strconv.AppendInt(dst, x, 10)
+	case float64:
+		return strconv.AppendFloat(dst, x, 'g', -1, 64)
+	default:
+		return fmt.Appendf(dst, "%v", v)
+	}
+}
+
+// explainTemplate is the parsed-once shape of an explain failure message:
+// which operator matched and the operand texts. Scanning 45 operators with
+// strings.Index per failed rule dominated explain CPU; templates are cached
+// per program (sync.Map, parallel-safe).
+type explainTemplate struct {
+	ok       bool
+	between  bool
+	leftRaw  string
+	opText   string
+	rightRaw string
+	loRaw    string
+	hiRaw    string
+}
+
+func buildExplainTemplate(expr string) *explainTemplate {
+	exprLower := lowerASCII(expr)
+	if len(exprLower) != len(expr) {
+		return &explainTemplate{}
+	}
+	for _, op := range explainExprOps {
 		idx := strings.Index(exprLower, op)
 		if idx < 0 {
 			continue
 		}
-		leftRaw := strings.TrimSpace(expr[:idx])
-		rightRaw := strings.TrimSpace(expr[idx+len(op):])
-		evalOpts := evalOptionsFrom(opts, vars)
+		t := &explainTemplate{
+			ok:       true,
+			leftRaw:  strings.TrimSpace(expr[:idx]),
+			rightRaw: strings.TrimSpace(expr[idx+len(op):]),
+			opText:   strings.TrimSpace(expr[idx : idx+len(op)]),
+		}
 		if strings.Contains(op, "between") {
-			idxAnd := strings.Index(strings.ToLower(rightRaw), " and ")
-			if idxAnd >= 0 {
-				loRaw := strings.TrimSpace(rightRaw[:idxAnd])
-				hiRaw := strings.TrimSpace(rightRaw[idxAnd+5:])
-				left, leftErr := EvalExpr(leftRaw, evalOpts)
-				lo, loErr := EvalExpr(loRaw, evalOpts)
-				hi, hiErr := EvalExpr(hiRaw, evalOpts)
-				if leftErr == nil && loErr == nil && hiErr == nil {
-					return fmt.Sprintf("condition false: %s %s %s and %s (actual=%v, range=[%v, %v])", leftRaw, strings.TrimSpace(expr[idx:idx+len(op)]), loRaw, hiRaw, left, lo, hi)
-				}
+			if idxAnd := strings.Index(lowerASCII(t.rightRaw), " and "); idxAnd >= 0 {
+				t.between = true
+				t.loRaw = strings.TrimSpace(t.rightRaw[:idxAnd])
+				t.hiRaw = strings.TrimSpace(t.rightRaw[idxAnd+5:])
 			}
 		}
-		left, leftErr := EvalExpr(leftRaw, evalOpts)
-		right, rightErr := EvalExpr(rightRaw, evalOpts)
-		if leftErr != nil || rightErr != nil {
-			return ""
-		}
-		return fmt.Sprintf("condition false: %s %s %s (actual=%v expected=%v)", leftRaw, strings.TrimSpace(expr[idx:idx+len(op)]), rightRaw, left, right)
+		return t
 	}
-	return ""
+	return &explainTemplate{}
+}
+
+func (s *decisionProgramState) explainTemplateFor(expr string) *explainTemplate {
+	if s == nil {
+		return buildExplainTemplate(expr)
+	}
+	if cached, ok := s.explainCache.Load(expr); ok {
+		return cached.(*explainTemplate)
+	}
+	t := buildExplainTemplate(expr)
+	if existing, loaded := s.explainCache.LoadOrStore(expr, t); loaded {
+		return existing.(*explainTemplate)
+	}
+	return t
+}
+
+func explainExpressionFailure(expr string, vars map[string]any, opts *Options, state *decisionProgramState) string {
+	t := state.explainTemplateFor(expr)
+	if !t.ok {
+		return ""
+	}
+	if t.between {
+		left, leftErr := explainOperand(t.leftRaw, vars, opts, state)
+		lo, loErr := explainOperand(t.loRaw, vars, opts, state)
+		hi, hiErr := explainOperand(t.hiRaw, vars, opts, state)
+		if leftErr == nil && loErr == nil && hiErr == nil {
+			buf := make([]byte, 0, len(expr)+64)
+			buf = append(buf, "condition false: "...)
+			buf = append(buf, t.leftRaw...)
+			buf = append(buf, ' ')
+			buf = append(buf, t.opText...)
+			buf = append(buf, ' ')
+			buf = append(buf, t.loRaw...)
+			buf = append(buf, " and "...)
+			buf = append(buf, t.hiRaw...)
+			buf = append(buf, " (actual="...)
+			buf = appendExplainValue(buf, left)
+			buf = append(buf, ", range=["...)
+			buf = appendExplainValue(buf, lo)
+			buf = append(buf, ", "...)
+			buf = appendExplainValue(buf, hi)
+			buf = append(buf, "])"...)
+			return unsafe.String(unsafe.SliceData(buf), len(buf))
+		}
+		// Fall through to the plain form, matching prior behaviour when a
+		// between operand fails to evaluate.
+	}
+	left, leftErr := explainOperand(t.leftRaw, vars, opts, state)
+	right, rightErr := explainOperand(t.rightRaw, vars, opts, state)
+	if leftErr != nil || rightErr != nil {
+		return ""
+	}
+	buf := make([]byte, 0, len(expr)+64)
+	buf = append(buf, "condition false: "...)
+	buf = append(buf, t.leftRaw...)
+	buf = append(buf, ' ')
+	buf = append(buf, t.opText...)
+	buf = append(buf, ' ')
+	buf = append(buf, t.rightRaw...)
+	buf = append(buf, " (actual="...)
+	buf = appendExplainValue(buf, left)
+	buf = append(buf, " expected="...)
+	buf = appendExplainValue(buf, right)
+	buf = append(buf, ')')
+	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }
 
 func chooseDecisionPolicy(strategy string, rules []DecisionRule) (DecisionRule, bool) {
@@ -2336,13 +2494,18 @@ func decisionVars(program *DecisionProgram, input map[string]any) map[string]any
 	if input == nil {
 		input = map[string]any{}
 	}
-	if len(program.Constants) == 0 {
+	state := program.ensureState()
+	if len(program.Constants) == 0 && !state.hasLets() {
 		if context, ok := input["context"].(map[string]any); !ok || len(context) == 0 {
 			return input
 		}
 	}
-	vars := map[string]any{}
+	vars := make(map[string]any, len(program.Constants)+len(state.lets)+len(input))
 	for k, v := range program.Constants {
+		vars[k] = v
+	}
+	// Document lets are defaults: an input fact with the same name wins.
+	for k, v := range state.lets {
 		vars[k] = v
 	}
 	for k, v := range input {
@@ -2391,12 +2554,25 @@ func resolveDecisionParams(params []DecisionParam, input map[string]any) (map[st
 // condition can call decision() and no host functions/scopes are configured:
 // the common explain-off hot path then allocates no options copy at all.
 func decisionEvalOptionsFor(ctx context.Context, opts *Options, program *DecisionProgram, def *DecisionDefinition, input map[string]any, evalOpts DecisionEvaluateOptions, stack []string, current *DecisionResult) *Options {
-	if opts == nil || (len(opts.EvalFunctions) == 0 && len(opts.Context) == 0 && len(opts.Session) == 0) {
+	state := program.ensureState()
+	noHost := opts == nil || (len(opts.EvalFunctions) == 0 && len(opts.Context) == 0 && len(opts.Session) == 0)
+	if noHost {
 		decisionFunctions.RLock()
 		registered := len(decisionFunctions.m)
 		decisionFunctions.RUnlock()
 		if registered == 0 && !decisionUsesCall(def) {
-			return opts
+			if !state.hasFunctions() {
+				return opts
+			}
+			// Only document functions are needed: reuse the program's
+			// cached function table instead of rebuilding one (and the
+			// decision() closure) on every evaluation.
+			cp := &Options{}
+			if opts != nil {
+				*cp = *opts
+			}
+			cp.EvalFunctions = state.fnTable
+			return cp
 		}
 	}
 	return decisionEvalOptions(ctx, opts, program, input, evalOpts, stack, current)
@@ -2443,6 +2619,9 @@ func decisionEvalOptions(ctx context.Context, opts *Options, program *DecisionPr
 		*cp = *opts
 	}
 	funcs := decisionEvalFunctions(opts)
+	if state := program.ensureState(); state.hasFunctions() {
+		funcs = state.functionTable(0, funcs)
+	}
 	if funcs == nil {
 		funcs = map[string]EvalFunction{}
 	}
@@ -2745,11 +2924,47 @@ func appendApplyTrace(result *DecisionResult, rule DecisionRule, summary decisio
 	}
 }
 
+// explainNodeIDs interns "kind:index" graph node IDs in per-kind slices.
+// The same IDs recur on every explained evaluation; building them per node
+// was one allocation per trace step. Slices grow to the largest explain
+// length seen per kind and are capped.
+var explainNodeIDs = struct {
+	sync.RWMutex
+	byKind map[string][]string
+}{byKind: map[string][]string{}}
+
+func explainNodeID(kind string, i int) string {
+	explainNodeIDs.RLock()
+	ids := explainNodeIDs.byKind[kind]
+	if i < len(ids) {
+		id := ids[i]
+		explainNodeIDs.RUnlock()
+		return id
+	}
+	explainNodeIDs.RUnlock()
+	if i >= 65536 {
+		return kind + ":" + strconv.Itoa(i)
+	}
+	explainNodeIDs.Lock()
+	defer explainNodeIDs.Unlock()
+	ids = explainNodeIDs.byKind[kind]
+	for len(ids) <= i {
+		ids = append(ids, kind+":"+strconv.Itoa(len(ids)))
+	}
+	explainNodeIDs.byKind[kind] = ids
+	return ids[i]
+}
+
 func decisionExplainGraph(result *DecisionResult) []DecisionExplainNode {
 	if result == nil || len(result.Explain) == 0 {
 		return nil
 	}
-	nodes := make([]DecisionExplainNode, 0, len(result.Explain)+1)
+	// Reuse the pooled result's graph capacity instead of allocating a
+	// fresh node slice on every explained evaluation.
+	nodes := result.ExplainGraph[:0]
+	if cap(nodes) < len(result.Explain)+1 {
+		nodes = make([]DecisionExplainNode, 0, len(result.Explain)+1)
+	}
 	root := "decision:" + result.DecisionID
 	nodes = append(nodes, DecisionExplainNode{ID: root, Kind: "decision", Label: result.DecisionID, Status: result.Effect, Details: map[string]any{"effect": result.Effect, "policy_id": result.PolicyID}})
 	for i, step := range result.Explain {
@@ -2764,20 +2979,25 @@ func decisionExplainGraph(result *DecisionResult) []DecisionExplainNode {
 		case "decision_call":
 			kind = "decision_call"
 		}
-		id := fmt.Sprintf("%s:%d", kind, i)
+		id := explainNodeID(kind, i)
 		label := firstNonEmpty(step.RuleID, step.Action, step.Event, step.Message, step.Status)
-		details := map[string]any{"status": step.Status}
-		if step.Effect != "" {
-			details["effect"] = step.Effect
-		}
-		if step.ReasonCode != "" {
-			details["reason_code"] = step.ReasonCode
-		}
-		if len(step.Tags) > 0 {
-			details["tags"] = step.Tags
-		}
-		if step.ScoreDelta != 0 {
-			details["score_delta"] = step.ScoreDelta
+		// Details only when there is something beyond the node's own
+		// Status field; a map per trace step dominated explain allocations.
+		var details map[string]any
+		if step.Effect != "" || step.ReasonCode != "" || len(step.Tags) > 0 || step.ScoreDelta != 0 {
+			details = map[string]any{"status": step.Status}
+			if step.Effect != "" {
+				details["effect"] = step.Effect
+			}
+			if step.ReasonCode != "" {
+				details["reason_code"] = step.ReasonCode
+			}
+			if len(step.Tags) > 0 {
+				details["tags"] = step.Tags
+			}
+			if step.ScoreDelta != 0 {
+				details["score_delta"] = step.ScoreDelta
+			}
 		}
 		nodes = append(nodes, DecisionExplainNode{ID: id, Kind: kind, Label: label, RuleID: step.RuleID, Status: step.Status, Parent: root, Details: details})
 	}
@@ -3082,7 +3302,7 @@ func evaluateDecisionRank(ctx context.Context, program *DecisionProgram, decisio
 			if rule.Condition == nil {
 				continue
 			}
-			ok, err := evalNormalizedCondition(rule.Condition, candidateVars, opts)
+			ok, err := evalNormalizedConditionCached(rule.Condition, candidateVars, opts, program.state)
 			if err != nil {
 				result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: rule.Span})
 				if explain {
@@ -3617,8 +3837,38 @@ func cloneStringAny(in map[string]any) map[string]any {
 	return out
 }
 
+var (
+	decisionTrue  = true
+	decisionFalse = false
+)
+
+func (r DecisionRule) traceMatchedOr() string {
+	if r.traceMatched != "" {
+		return r.traceMatched
+	}
+	return r.ID + ": matched"
+}
+
+func (r DecisionRule) traceSkippedOr() string {
+	if r.traceSkipped != "" {
+		return r.traceSkipped
+	}
+	return r.ID + ": condition false"
+}
+
+func (r DecisionRule) traceErrorOr() string {
+	if r.traceError != "" {
+		return r.traceError
+	}
+	return r.ID + ": condition error"
+}
+
+// boolPtr returns a shared pointer; callers must not mutate through it.
 func boolPtr(v bool) *bool {
-	return &v
+	if v {
+		return &decisionTrue
+	}
+	return &decisionFalse
 }
 
 func floatPtr(v float64) *float64 {

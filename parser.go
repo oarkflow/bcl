@@ -22,6 +22,7 @@ func ParseFile(name string, src []byte) (*Document, error) {
 		return nil, errs
 	}
 	p := &parser{file: name, source: source, toks: toks}
+	p.presizeArenas()
 	doc := &Document{File: name}
 	doc.Items = p.parseNodes(tokEOF)
 	if len(p.errs) > 0 {
@@ -105,10 +106,136 @@ type parser struct {
 	pos    int
 	errs   ErrorList
 	depth  int
+	// Node arenas: AST nodes are allocated from slabs so a document with
+	// dozens of assignments/values costs a handful of allocations instead
+	// of one per node. Pointers into a slab stay valid across regrowth
+	// (they keep the old backing array alive); the document retains the
+	// slabs for its lifetime, which it would retain node-by-node anyway.
+	assignArena []Assignment
+	litArena    []Literal
+	blockArena  []Block
+	objectArena []Object
+	exprArena   []Expr
+	refArena    []Reference
+	listArena   []List
+	callArena   []Call
+	condArena   []Condition
+	spreadArena []Spread
+	constArena  []ConstDecl
+	schemaArena []SchemaDecl
+	typeArena   []TypeDecl
+	paramArena  []ParamDecl
+	letArena    []LetDecl
+	fnArena     []FnDecl
+	importArena []ImportDecl
+	// nodeArena/valueArena/condChildArena back parseNodes/parseList/
+	// buildCondition slices via reserved segments (see reserveNodes).
+	nodeArena      []Node
+	valueArena     []Value
+	condChildArena []*Condition
 	// aborted stops the parse after the depth limit is reported. peek then yields
 	// EOF, so every loop in the recursive descent unwinds instead of spinning on
 	// input it has refused to descend into.
 	aborted bool
+}
+
+// alloc helpers return a pointer to a copy of v stored in the parser arena.
+func (p *parser) allocAssignment(v Assignment) *Assignment {
+	p.assignArena = append(p.assignArena, v)
+	return &p.assignArena[len(p.assignArena)-1]
+}
+func (p *parser) allocLiteral(v Literal) *Literal {
+	switch data := v.Data.(type) {
+	case string:
+		v.Data = boxedString(data)
+	case bool:
+		v.Data = boxedBool(data)
+	}
+	p.litArena = append(p.litArena, v)
+	return &p.litArena[len(p.litArena)-1]
+}
+func (p *parser) allocBlock(v Block) *Block {
+	p.blockArena = append(p.blockArena, v)
+	return &p.blockArena[len(p.blockArena)-1]
+}
+func (p *parser) allocObject(v Object) *Object {
+	p.objectArena = append(p.objectArena, v)
+	return &p.objectArena[len(p.objectArena)-1]
+}
+func (p *parser) allocExpr(v Expr) *Expr {
+	p.exprArena = append(p.exprArena, v)
+	return &p.exprArena[len(p.exprArena)-1]
+}
+func (p *parser) allocReference(v Reference) *Reference {
+	p.refArena = append(p.refArena, v)
+	return &p.refArena[len(p.refArena)-1]
+}
+func (p *parser) allocList(v List) *List {
+	p.listArena = append(p.listArena, v)
+	return &p.listArena[len(p.listArena)-1]
+}
+func (p *parser) allocCall(v Call) *Call {
+	p.callArena = append(p.callArena, v)
+	return &p.callArena[len(p.callArena)-1]
+}
+func (p *parser) allocCondition(v Condition) *Condition {
+	p.condArena = append(p.condArena, v)
+	return &p.condArena[len(p.condArena)-1]
+}
+func (p *parser) allocSpread(v Spread) *Spread {
+	p.spreadArena = append(p.spreadArena, v)
+	return &p.spreadArena[len(p.spreadArena)-1]
+}
+func (p *parser) allocConst(v ConstDecl) *ConstDecl {
+	p.constArena = append(p.constArena, v)
+	return &p.constArena[len(p.constArena)-1]
+}
+func (p *parser) allocSchema(v SchemaDecl) *SchemaDecl {
+	p.schemaArena = append(p.schemaArena, v)
+	return &p.schemaArena[len(p.schemaArena)-1]
+}
+func (p *parser) allocTypeDecl(v TypeDecl) *TypeDecl {
+	p.typeArena = append(p.typeArena, v)
+	return &p.typeArena[len(p.typeArena)-1]
+}
+func (p *parser) allocParam(v ParamDecl) *ParamDecl {
+	p.paramArena = append(p.paramArena, v)
+	return &p.paramArena[len(p.paramArena)-1]
+}
+func (p *parser) allocLet(v LetDecl) *LetDecl {
+	p.letArena = append(p.letArena, v)
+	return &p.letArena[len(p.letArena)-1]
+}
+func (p *parser) allocFn(v FnDecl) *FnDecl {
+	p.fnArena = append(p.fnArena, v)
+	return &p.fnArena[len(p.fnArena)-1]
+}
+func (p *parser) allocImport(v ImportDecl) *ImportDecl {
+	p.importArena = append(p.importArena, v)
+	return &p.importArena[len(p.importArena)-1]
+}
+
+// presizeArenas sizes node slabs from the token count so typical documents
+// allocate each slab once.
+func (p *parser) presizeArenas() {
+	n := len(p.toks)
+	if n < 16 {
+		return
+	}
+	// Only the two dominant node kinds are presized; rarer kinds grow
+	// lazily so small documents do not pay for nine slab allocations.
+	p.assignArena = make([]Assignment, 0, n/6+2)
+	p.litArena = make([]Literal, 0, n/8+2)
+	p.blockArena = make([]Block, 0, n/16+2)
+	p.objectArena = make([]Object, 0, n/24+2)
+	p.refArena = make([]Reference, 0, n/24+2)
+	p.condArena = make([]Condition, 0, 8)
+	p.exprArena = make([]Expr, 0, 4)
+	p.listArena = make([]List, 0, 4)
+	p.callArena = make([]Call, 0, 4)
+	p.nodeArena = make([]Node, 0, n/4+4)
+	p.valueArena = make([]Value, 0, n/16+4)
+	p.condChildArena = make([]*Condition, 0, 16)
 }
 
 // enter records one level of nesting, reporting the depth limit exactly once.
@@ -131,24 +258,176 @@ func (p *parser) parseNodes(until tokenKind) []Node {
 		return nil
 	}
 	defer p.leave()
-	nodes := make([]Node, 0, p.nodeCapacity(until))
+	// Reserve an exact segment of the node arena for this node list. Nested
+	// lists reserve after it, so the parent segment stays contiguous while
+	// children parse. The three-index slice forces append to reallocate if
+	// the count scan underestimates, never overwriting child segments.
+	count := p.countNodes(until)
+	start := len(p.nodeArena)
+	if cap(p.nodeArena)-start < count {
+		grown := make([]Node, start, start+count+8)
+		copy(grown, p.nodeArena)
+		p.nodeArena = grown
+	}
+	p.nodeArena = p.nodeArena[:start+count]
+	nodes := p.nodeArena[start : start+count : start+count]
+	idx := 0
+	var pendingAnnotations []string
 	for {
 		p.skipNodeSeparators()
+		// Annotations: @merge(append_unique), @deprecated("use x"), @sensitive
+		// attach to the next assignment or block.
+		if p.peek().kind == tokOperator && p.peek().text == "@" {
+			if ann, ok := p.parseAnnotation(); ok {
+				pendingAnnotations = append(pendingAnnotations, ann)
+				continue
+			}
+		}
 		if p.peek().kind == until || p.peek().kind == tokEOF {
 			if until != tokEOF && p.peek().kind != until {
 				p.error(p.peek(), "unexpected end of file, expected '}'")
 			} else if until != tokEOF {
 				p.next()
 			}
-			return nodes
+			return nodes[:idx]
 		}
 		n := p.parseNode()
 		if n != nil {
-			nodes = append(nodes, n)
+			if len(pendingAnnotations) > 0 {
+				switch x := n.(type) {
+				case *Assignment:
+					x.Annotations = append(x.Annotations, pendingAnnotations...)
+				case *Block:
+					x.Annotations = append(x.Annotations, pendingAnnotations...)
+				}
+				pendingAnnotations = nil
+			}
+			if idx < count {
+				nodes[idx] = n
+				idx++
+			} else {
+				nodes = append(nodes, n)
+				idx = len(nodes)
+				count = idx
+			}
 		} else {
+			pendingAnnotations = nil
 			p.recoverLine()
 		}
 	}
+}
+
+// countNodes scans ahead counting top-level nodes in the upcoming node list
+// (identifiers/strings/numbers/blocks at brace depth zero after a separator).
+// It is a capacity hint only: underestimates fall back to append growth.
+func (p *parser) countNodes(until tokenKind) int {
+	count := 0
+	depth := 0
+	atStart := true
+	for i := p.pos; i < len(p.toks); i++ {
+		t := p.toks[i]
+		if t.kind == tokEOF {
+			break
+		}
+		if depth == 0 && until != tokEOF && t.kind == until {
+			break
+		}
+		if depth == 0 && atStart && t.kind == tokOperator && t.text == "@" {
+			// Annotation line: not a node; the annotated node follows.
+			for i < len(p.toks) && p.toks[i].kind != tokNewline && p.toks[i].kind != tokEOF {
+				i++
+			}
+			continue
+		}
+		if depth == 0 && atStart {
+			switch t.kind {
+			case tokIdent, tokString, tokNumber, tokLBrace:
+				count++
+				atStart = false
+			case tokOperator:
+				if t.text == "&" || t.text == "!" || t.text == "-" {
+					count++
+					atStart = false
+				}
+			case tokLParen:
+				count++
+				atStart = false
+			}
+		}
+		switch t.kind {
+		case tokLBrace, tokLBracket, tokLParen:
+			depth++
+		case tokRBrace, tokRBracket, tokRParen:
+			if depth > 0 {
+				depth--
+			}
+			if depth == 0 && t.kind == tokRBrace {
+				atStart = true
+				continue
+			}
+		case tokNewline:
+			if depth == 0 {
+				atStart = true
+				continue
+			}
+		case tokOperator:
+			if depth == 0 && t.text == ";" {
+				atStart = true
+				continue
+			}
+		}
+		if depth == 0 && t.kind != tokNewline {
+			atStart = false
+		}
+	}
+	return count
+}
+
+// reserveValues reserves count slots in the value arena and returns the
+// segment (three-index, append-safe). Used for list/call item slices.
+func (p *parser) reserveValues(count int) []Value {
+	start := len(p.valueArena)
+	if cap(p.valueArena)-start < count {
+		grown := make([]Value, start, start+count+8)
+		copy(grown, p.valueArena)
+		p.valueArena = grown
+	}
+	p.valueArena = p.valueArena[:start+count]
+	return p.valueArena[start : start+count : start+count]
+}
+
+// countListItems counts top-level items/args from the current position
+// (just after '[' or '(') up to the matching close token.
+func (p *parser) countListItems(closeKind tokenKind) int {
+	count := 0
+	depth := 0
+	atStart := true
+	for i := p.pos; i < len(p.toks); i++ {
+		t := p.toks[i]
+		if t.kind == tokEOF {
+			break
+		}
+		if depth == 0 && t.kind == closeKind {
+			break
+		}
+		if depth == 0 && atStart && t.kind != tokNewline && t.kind != tokComma {
+			count++
+			atStart = false
+		}
+		switch t.kind {
+		case tokLBrace, tokLBracket, tokLParen:
+			depth++
+		case tokRBrace, tokRBracket, tokRParen:
+			if depth > 0 {
+				depth--
+			}
+		case tokComma:
+			if depth == 0 {
+				atStart = true
+			}
+		}
+	}
+	return count
 }
 
 func (p *parser) nodeCapacity(until tokenKind) int {
@@ -172,6 +451,34 @@ func (p *parser) nodeCapacity(until tokenKind) int {
 	return 4
 }
 
+// parseAnnotation parses @name, @name(arg), @name("arg") and returns the
+// normalized "name(arg)" form.
+func (p *parser) parseAnnotation() (string, bool) {
+	at := p.next() // @
+	if p.peek().kind != tokIdent {
+		p.errorCode(at, CodeSyntaxDeclaration, "expected annotation name after @")
+		p.recoverLine()
+		return "", false
+	}
+	name := p.next().text
+	if p.peek().kind != tokLParen {
+		return name, true
+	}
+	p.next()
+	var args []string
+	for p.peek().kind != tokRParen && p.peek().kind != tokEOF && p.peek().kind != tokNewline {
+		t := p.next()
+		if t.kind == tokComma {
+			continue
+		}
+		args = append(args, t.text)
+	}
+	if p.peek().kind == tokRParen {
+		p.next()
+	}
+	return name + "(" + strings.Join(args, ",") + ")", true
+}
+
 func (p *parser) parseNode() Node {
 	t := p.peek()
 	if t.kind == tokOperator && t.text == "&" {
@@ -180,7 +487,7 @@ func (p *parser) parseNode() Node {
 	if t.kind == tokLBrace {
 		lb := p.next()
 		body := p.parseNodes(tokRBrace)
-		return &Object{Fields: body, Span: lb.span}
+		return p.allocObject(Object{Fields: body, Span: lb.span})
 	}
 	if t.kind == tokOperator && (t.text == "!" || t.text == "-") {
 		return p.parseExprNode(p.next())
@@ -195,22 +502,22 @@ func (p *parser) parseNode() Node {
 	if t.kind == tokNumber {
 		name := p.next()
 		if p.peek().kind == tokNewline || p.peek().kind == tokRBrace || p.peek().kind == tokEOF {
-			return &Assignment{Name: name.text, Value: &Reference{Path: "", Span: name.span}, Span: name.span}
+			return p.allocAssignment(Assignment{Name: name.text, Value: p.allocReference(Reference{Path: "", Span: name.span}), Span: name.span})
 		}
 		v := p.parseValueUntilLine()
-		return &Assignment{Name: name.text, Value: v, Span: spanJoin(name.span, v.GetSpan())}
+		return p.allocAssignment(Assignment{Name: name.text, Value: v, Span: spanJoin(name.span, v.GetSpan())})
 	}
 	if t.kind == tokString {
 		name := p.next()
 		if p.peek().kind == tokLBrace {
 			lb := p.next()
-			return &Assignment{Name: name.text, Value: &Object{Fields: p.parseNodes(tokRBrace), Span: spanJoin(name.span, lb.span)}, Span: name.span}
+			return p.allocAssignment(Assignment{Name: name.text, Value: p.allocObject(Object{Fields: p.parseNodes(tokRBrace), Span: spanJoin(name.span, lb.span)}), Span: name.span})
 		}
 		if p.peek().kind == tokNewline || p.peek().kind == tokRBrace || p.peek().kind == tokEOF {
-			return &Assignment{Name: name.text, Value: &Literal{Type: "string", Data: name.text, Span: name.span}, Span: name.span}
+			return p.allocAssignment(Assignment{Name: name.text, Value: p.allocLiteral(Literal{Type: "string", Data: boxedString(name.text), Span: name.span}), Span: name.span})
 		}
 		v := p.parseValueUntilLine()
-		return &Assignment{Name: name.text, Value: v, Span: spanJoin(name.span, v.GetSpan())}
+		return p.allocAssignment(Assignment{Name: name.text, Value: v, Span: spanJoin(name.span, v.GetSpan())})
 	}
 	switch t.text {
 	case "let":
@@ -249,13 +556,13 @@ func (p *parser) parseNode() Node {
 		targetType := p.next()
 		targetID := p.next()
 		bodyStart := p.next()
-		return &Block{Type: "override", ID: targetType.text + "." + targetID.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)}
+		return p.allocBlock(Block{Type: "override", ID: targetType.text + "." + targetID.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)})
 	}
 	if name.text == "use" && p.peek().kind == tokIdent && p.peekN(1).kind == tokString && p.peekN(2).kind == tokLBrace {
 		targetType := p.next()
 		targetID := p.next()
 		bodyStart := p.next()
-		return &Block{Type: "use", ID: targetType.text + "." + targetID.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)}
+		return p.allocBlock(Block{Type: "use", ID: targetType.text + "." + targetID.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)})
 	}
 	if name.text == "when" && p.peek().kind != tokLBrace && p.conditionalBlockAhead() {
 		return p.parseConditionalBlock(name)
@@ -275,39 +582,39 @@ func (p *parser) parseNode() Node {
 	if name.text == "override" && p.peek().kind == tokIdent && p.peekN(1).kind == tokLBrace {
 		target := p.next()
 		bodyStart := p.next()
-		return &Block{Type: "override", ID: target.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)}
+		return p.allocBlock(Block{Type: "override", ID: target.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)})
 	}
 	if p.peek().kind == tokString && p.peekN(1).kind == tokLBrace {
 		id := p.next()
 		bodyStart := p.next()
-		return &Block{Type: name.text, ID: id.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)}
+		return p.allocBlock(Block{Type: name.text, ID: id.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)})
 	}
 	if p.peek().kind == tokNumber && p.peekN(1).kind == tokLBrace {
 		id := p.next()
 		bodyStart := p.next()
-		return &Block{Type: name.text, ID: id.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)}
+		return p.allocBlock(Block{Type: name.text, ID: id.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)})
 	}
 	if p.peek().kind == tokIdent && p.peekN(1).kind == tokLBrace {
 		id := p.next()
 		bodyStart := p.next()
-		return &Block{Type: name.text, ID: id.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)}
+		return p.allocBlock(Block{Type: name.text, ID: id.text, Body: p.parseNodes(tokRBrace), Span: spanJoin(name.span, bodyStart.span)})
 	}
 	if p.peek().kind == tokIdent && (p.peekN(1).kind == tokString || p.peekN(1).kind == tokHeredoc) {
 		kind := p.next()
 		val := p.parseValue()
-		obj := &Object{Fields: []Node{
-			&Assignment{Name: "type", Value: &Literal{Type: "identifier", Data: kind.text, Span: kind.span}, Span: kind.span},
-			&Assignment{Name: "value", Value: val, Span: val.GetSpan()},
-		}, Span: spanJoin(kind.span, val.GetSpan())}
-		return &Assignment{Name: name.text, Value: obj, Span: spanJoin(name.span, val.GetSpan())}
+		obj := p.allocObject(Object{Fields: []Node{
+			p.allocAssignment(Assignment{Name: "type", Value: p.allocLiteral(Literal{Type: "identifier", Data: boxedString(kind.text), Span: kind.span}), Span: kind.span}),
+			p.allocAssignment(Assignment{Name: "value", Value: val, Span: val.GetSpan()}),
+		}, Span: spanJoin(kind.span, val.GetSpan())})
+		return p.allocAssignment(Assignment{Name: name.text, Value: obj, Span: spanJoin(name.span, val.GetSpan())})
 	}
 	if p.peek().kind == tokLBrace {
 		lb := p.next()
 		body := p.parseNodes(tokRBrace)
 		if isKnownBlock(name.text) || isCapitalizedBlockName(name.text) {
-			return &Block{Type: name.text, Body: body, Span: spanJoin(name.span, lb.span)}
+			return p.allocBlock(Block{Type: name.text, Body: body, Span: spanJoin(name.span, lb.span)})
 		}
-		return &Assignment{Name: name.text, Value: blockValue(name.text, body, spanJoin(name.span, lb.span)), Span: name.span}
+		return p.allocAssignment(Assignment{Name: name.text, Value: p.blockValue(name.text, body, spanJoin(name.span, lb.span)), Span: name.span})
 	}
 	if p.startsExpressionAfterName() {
 		return p.parseExprNode(name)
@@ -322,10 +629,10 @@ func (p *parser) parseNode() Node {
 			p.errorCode(p.peek(), CodeSyntaxValue, "expected value after '='")
 			return nil
 		}
-		return &Assignment{Name: name.text, Value: &Reference{Path: "", Span: name.span}, Span: name.span}
+		return p.allocAssignment(Assignment{Name: name.text, Value: p.allocReference(Reference{Path: "", Span: name.span}), Span: name.span})
 	}
 	v := p.parseValueUntilLine()
-	return &Assignment{Name: name.text, Value: v, Span: spanJoin(name.span, v.GetSpan())}
+	return p.allocAssignment(Assignment{Name: name.text, Value: v, Span: spanJoin(name.span, v.GetSpan())})
 }
 
 func (p *parser) parseSpread() Node {
@@ -341,7 +648,7 @@ func (p *parser) parseSpread() Node {
 			sp = spanJoin(sp, body[len(body)-1].GetSpan())
 		}
 	}
-	return &Spread{Target: target.text, Body: body, Span: sp}
+	return p.allocSpread(Spread{Target: target.text, Body: body, Span: sp})
 }
 
 func (p *parser) parseSpreadTarget() token {
@@ -418,8 +725,8 @@ func (p *parser) parseConditionalBlock(first token) Node {
 	}
 	bodyStart := p.expect(tokLBrace, "expected conditional block body")
 	body := p.parseNodes(tokRBrace)
-	cond := &Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, bodyStart.span)}
-	return &Block{Type: first.text, ID: cond.Raw, Body: body, Span: spanJoin(start, bodyStart.span)}
+	cond := p.allocExpr(Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, bodyStart.span)})
+	return p.allocBlock(Block{Type: first.text, ID: cond.Raw, Body: body, Span: spanJoin(start, bodyStart.span)})
 }
 
 func (p *parser) startsExpressionAfterName() bool {
@@ -449,21 +756,12 @@ func (p *parser) dottedAssignmentAhead() bool {
 }
 
 func (p *parser) parseDottedAssignment(first token) Node {
-	var b strings.Builder
-	b.Grow(32)
-	b.WriteString(first.text)
-	for p.peek().kind == tokDot {
-		p.next()
-		seg := p.expect(tokIdent, "expected assignment path segment").text
-		b.WriteByte('.')
-		b.WriteString(seg)
-	}
-	name := b.String()
+	name := p.collectRef(first)
 	if p.peek().kind == tokEqual {
 		p.next()
 	}
 	v := p.parseValueUntilLine()
-	return &Assignment{Name: name, Value: v, Span: spanJoin(first.span, v.GetSpan())}
+	return p.allocAssignment(Assignment{Name: name, Value: v, Span: spanJoin(first.span, v.GetSpan())})
 }
 
 func (p *parser) parseExprNode(first token) Node {
@@ -488,8 +786,8 @@ func (p *parser) parseExprNode(first token) Node {
 	if p.pos > 0 {
 		end = p.toks[p.pos-1].span
 	}
-	out := &Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, end)}
-	return &Assignment{Name: "$expr", Value: out, Span: out.Span}
+	out := p.allocExpr(Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, end)})
+	return p.allocAssignment(Assignment{Name: "$expr", Value: out, Span: out.Span})
 }
 
 func (p *parser) parseLineStringAssignment(name token) Node {
@@ -513,11 +811,11 @@ func (p *parser) parseLineStringAssignment(name token) Node {
 	if p.pos > 0 {
 		sp = spanJoin(sp, p.toks[p.pos-1].span)
 	}
-	return &Assignment{
+	return p.allocAssignment(Assignment{
 		Name:  name.text,
-		Value: &Literal{Type: "string", Data: p.rawExpr(rawStart, rawEnd), Span: sp},
+		Value: p.allocLiteral(Literal{Type: "string", Data: boxedString(p.rawExpr(rawStart, rawEnd)), Span: sp}),
 		Span:  sp,
-	}
+	})
 }
 
 // letDeclAhead reports whether the upcoming tokens are a let declaration
@@ -555,7 +853,7 @@ func (p *parser) letDeclAhead() bool {
 
 func (p *parser) parseLet() Node {
 	start := p.next() // let
-	decl := &LetDecl{Span: start.span}
+	decl := p.allocLet(LetDecl{Span: start.span})
 	if p.peek().kind == tokLBrace {
 		p.next()
 		decl.Destructure = true
@@ -634,7 +932,7 @@ func (p *parser) fnArrowAhead() bool {
 func (p *parser) parseFn() Node {
 	start := p.next() // fn
 	name := p.expect(tokIdent, "expected function name after fn")
-	decl := &FnDecl{Name: name.text, Span: spanJoin(start.span, name.span)}
+	decl := p.allocFn(FnDecl{Name: name.text, Span: spanJoin(start.span, name.span)})
 	p.expect(tokLParen, "expected '(' after function name")
 	for {
 		p.skipNewlines()
@@ -787,7 +1085,7 @@ func fnBlockBodyToExpr(body string, p *parser, name token) string {
 func (p *parser) parseImport() Node {
 	start := p.next()
 	path := p.expect(tokString, "expected import path string")
-	imp := &ImportDecl{Path: path.text, Span: spanJoin(start.span, path.span)}
+	imp := p.allocImport(ImportDecl{Path: path.text, Span: spanJoin(start.span, path.span)})
 	if p.peek().kind == tokIdent && p.peek().text == "as" {
 		p.next()
 		alias := p.expect(tokIdent, "expected import alias")
@@ -801,7 +1099,7 @@ func (p *parser) parseParam() Node {
 	start := p.next()
 	name := p.expect(tokIdent, "expected param name")
 	typ := p.parseSchemaType()
-	param := &ParamDecl{Name: name.text, Type: typ, Span: spanJoin(start.span, name.span)}
+	param := p.allocParam(ParamDecl{Name: name.text, Type: typ, Span: spanJoin(start.span, name.span)})
 	if p.peek().kind == tokLBrace {
 		lb := p.next()
 		param.Span = spanJoin(param.Span, lb.span)
@@ -841,7 +1139,7 @@ func (p *parser) parseTypeDecl() Node {
 		p.next()
 	}
 	typ := p.parseSchemaType()
-	return &TypeDecl{Name: name.text, Type: typ, Span: spanJoin(start.span, name.span)}
+	return p.allocTypeDecl(TypeDecl{Name: name.text, Type: typ, Span: spanJoin(start.span, name.span)})
 }
 
 func (p *parser) parseConst() Node {
@@ -851,15 +1149,26 @@ func (p *parser) parseConst() Node {
 		p.next()
 	}
 	v := p.parseValueUntilLine()
-	return &ConstDecl{Name: name.text, Value: v, Span: spanJoin(start.span, v.GetSpan())}
+	return p.allocConst(ConstDecl{Name: name.text, Value: v, Span: spanJoin(start.span, v.GetSpan())})
+}
+
+// upsertSchemaField merges field into fields by name (linear: schemas are
+// small, and this avoids a map allocation per schema).
+func upsertSchemaField(fields []SchemaField, field SchemaField) []SchemaField {
+	for i := range fields {
+		if fields[i].Name == field.Name {
+			fields[i] = mergeSchemaField(fields[i], field)
+			return fields
+		}
+	}
+	return append(fields, field)
 }
 
 func (p *parser) parseSchema() Node {
 	start := p.next()
 	name := p.expect(tokIdent, "expected schema name")
 	p.expect(tokLBrace, "expected schema body")
-	s := &SchemaDecl{Name: name.text, Span: spanJoin(start.span, name.span), Fields: make([]SchemaField, 0, 16)}
-	fieldsByName := make(map[string]int, 16)
+	s := p.allocSchema(SchemaDecl{Name: name.text, Span: spanJoin(start.span, name.span), Fields: make([]SchemaField, 0, 8)})
 	for {
 		p.skipNewlines()
 		if p.peek().kind == tokRBrace || p.peek().kind == tokEOF {
@@ -869,7 +1178,7 @@ func (p *parser) parseSchema() Node {
 			return s
 		}
 		if p.peek().kind == tokIdent && p.peek().text == "type" {
-			p.parseLegacySchemaTypeClause(s, fieldsByName)
+			p.parseLegacySchemaTypeClause(s)
 			continue
 		}
 		if p.peek().kind == tokIdent && p.peekN(1).kind == tokLBrace {
@@ -880,28 +1189,17 @@ func (p *parser) parseSchema() Node {
 				s.Options = p.parseSchemaOptionsBlock()
 			case "fields":
 				for _, field := range p.parseSchemaFieldsSection() {
-					if i, ok := fieldsByName[field.Name]; ok {
-						s.Fields[i] = mergeSchemaField(s.Fields[i], field)
-						continue
-					}
-					fieldsByName[field.Name] = len(s.Fields)
-					s.Fields = append(s.Fields, field)
+					s.Fields = upsertSchemaField(s.Fields, field)
 				}
 			default:
 				if s.Sections == nil {
 					s.Sections = map[string]Value{}
 				}
-				s.Sections[name.text] = &Object{Fields: p.parseNodes(tokRBrace), Span: name.span}
+				s.Sections[name.text] = p.allocObject(Object{Fields: p.parseNodes(tokRBrace), Span: name.span})
 			}
 			continue
 		}
-		field := p.parseSchemaField()
-		if i, ok := fieldsByName[field.Name]; ok {
-			s.Fields[i] = mergeSchemaField(s.Fields[i], field)
-			continue
-		}
-		fieldsByName[field.Name] = len(s.Fields)
-		s.Fields = append(s.Fields, field)
+		s.Fields = upsertSchemaField(s.Fields, p.parseSchemaField())
 	}
 }
 
@@ -920,7 +1218,7 @@ func (p *parser) parseSchemaOptionsBlock() map[string]Value {
 			p.next()
 		}
 		if p.peek().kind == tokNewline || p.peek().kind == tokRBrace || p.peek().kind == tokEOF {
-			options[name.text] = &Literal{Type: "bool", Data: true, Span: name.span}
+			options[name.text] = p.allocLiteral(Literal{Type: "bool", Data: true, Span: name.span})
 			continue
 		}
 		options[name.text] = p.parseValueUntilLine()
@@ -987,7 +1285,7 @@ func (p *parser) parseSchemaSectionField() SchemaField {
 	return field
 }
 
-func (p *parser) parseLegacySchemaTypeClause(s *SchemaDecl, fieldsByName map[string]int) {
+func (p *parser) parseLegacySchemaTypeClause(s *SchemaDecl) {
 	p.next()
 	name := p.parseSchemaFieldName()
 	typ := p.parseSchemaType()
@@ -995,12 +1293,7 @@ func (p *parser) parseLegacySchemaTypeClause(s *SchemaDecl, fieldsByName map[str
 		typ = "any"
 	}
 	field := SchemaField{Name: name.text, Type: typ, Span: name.span}
-	if i, ok := fieldsByName[field.Name]; ok {
-		s.Fields[i] = mergeSchemaField(s.Fields[i], field)
-		return
-	}
-	fieldsByName[field.Name] = len(s.Fields)
-	s.Fields = append(s.Fields, field)
+	s.Fields = upsertSchemaField(s.Fields, field)
 }
 
 func mergeSchemaField(base, next SchemaField) SchemaField {
@@ -1684,7 +1977,8 @@ func (p *parser) schemaStringClause() string {
 
 func (p *parser) parseSchemaType() string {
 	var b strings.Builder
-	b.Grow(16)
+	first := ""
+	count := 0
 	depth := 0
 	for {
 		t := p.peek()
@@ -1704,14 +1998,26 @@ func (p *parser) parseSchemaType() string {
 			depth--
 		}
 		text := p.next().text
+		count++
+		if count == 1 {
+			first = text
+			continue
+		}
+		if count == 2 {
+			b.Grow(16)
+			b.WriteString(first)
+		}
 		if text == "," {
 			b.WriteString(", ")
 		} else {
 			b.WriteString(text)
 		}
 	}
-	if b.Len() == 0 {
+	if count == 0 {
 		return "any"
+	}
+	if count == 1 {
+		return first
 	}
 	return b.String()
 }
@@ -1739,9 +2045,11 @@ func (p *parser) parseValue() Value {
 	t := p.next()
 	switch t.kind {
 	case tokString, tokHeredoc:
-		return &Literal{Type: "string", Data: t.text, Span: t.span}
+		return p.allocLiteral(Literal{Type: "string", Data: boxedString(t.text), Span: t.span})
 	case tokNumber:
-		v, diag := parseNumberChecked(t)
+		p.litArena = append(p.litArena, Literal{})
+		v := &p.litArena[len(p.litArena)-1]
+		diag := parseNumberCheckedInto(t, v)
 		if diag != nil {
 			p.errs = append(p.errs, *diag)
 		}
@@ -1750,48 +2058,57 @@ func (p *parser) parseValue() Value {
 		path := p.collectRef(t)
 		switch t.text {
 		case "true":
-			return &Literal{Type: "bool", Data: true, Span: t.span}
+			return p.allocLiteral(Literal{Type: "bool", Data: true, Span: t.span})
 		case "false":
-			return &Literal{Type: "bool", Data: false, Span: t.span}
+			return p.allocLiteral(Literal{Type: "bool", Data: false, Span: t.span})
 		case "null":
-			return &Literal{Type: "null", Data: nil, Span: t.span}
+			return p.allocLiteral(Literal{Type: "null", Data: nil, Span: t.span})
 		}
 		if p.peek().kind == tokLParen {
 			t.text = path
 			return p.parseCall(t)
 		}
 		if path == t.text && !looksConstantName(path) {
-			return &Literal{Type: "identifier", Data: path, Span: t.span}
+			return p.allocLiteral(Literal{Type: "identifier", Data: boxedString(path), Span: t.span})
 		}
-		return &Reference{Path: path, Span: t.span}
+		return p.allocReference(Reference{Path: path, Span: t.span})
 	case tokLBracket:
 		return p.parseList(t)
 	case tokLBrace:
 		body := p.parseNodes(tokRBrace)
-		return &Object{Fields: body, Span: t.span}
+		return p.allocObject(Object{Fields: body, Span: t.span})
 	default:
 		p.errorCode(t, CodeSyntaxValue, "expected value")
-		return &Literal{Type: "null", Data: nil, Span: t.span}
+		return p.allocLiteral(Literal{Type: "null", Data: nil, Span: t.span})
 	}
 }
 
 func (p *parser) parseList(start token) Value {
 	if !p.enter(start) {
-		return &Literal{Type: "null", Data: nil, Span: start.span}
+		return p.allocLiteral(Literal{Type: "null", Data: nil, Span: start.span})
 	}
 	defer p.leave()
-	items := make([]Value, 0, 4)
+	items := p.reserveValues(p.countListItems(tokRBracket))
+	idx := 0
 	for {
 		p.skipNewlines()
 		if p.peek().kind == tokRBracket || p.peek().kind == tokEOF {
 			end := p.next()
-			return &List{Items: items, Tuple: len(items) > 0, Span: spanJoin(start.span, end.span)}
+			return p.allocList(List{Items: items[:idx], Tuple: idx > 0, Span: spanJoin(start.span, end.span)})
 		}
+		var item Value
 		if p.peek().kind == tokLBrace {
 			lb := p.next()
-			items = append(items, &Object{Fields: p.parseNodes(tokRBrace), Span: lb.span})
+			item = p.allocObject(Object{Fields: p.parseNodes(tokRBrace), Span: lb.span})
 		} else {
-			items = append(items, p.parseValue())
+			item = p.parseValue()
+		}
+		if idx < len(items) {
+			items[idx] = item
+			idx++
+		} else {
+			items = append(items, item)
+			idx = len(items)
 		}
 		p.skipNewlines()
 		if p.peek().kind == tokComma {
@@ -1802,14 +2119,17 @@ func (p *parser) parseList(start token) Value {
 
 func (p *parser) parseCall(name token) Value {
 	if !p.enter(name) {
-		return &Literal{Type: "null", Data: nil, Span: name.span}
+		return p.allocLiteral(Literal{Type: "null", Data: nil, Span: name.span})
 	}
 	defer p.leave()
 	p.next()
-	call := &Call{Name: name.text, Args: make([]Value, 0, 2), Span: name.span}
+	args := p.reserveValues(p.countListItems(tokRParen))
+	call := p.allocCall(Call{Name: name.text, Args: args[:0], Span: name.span})
+	idx := 0
 	for {
 		p.skipNewlines()
 		if p.peek().kind == tokRParen || p.peek().kind == tokEOF {
+			call.Args = args[:idx]
 			call.Span = spanJoin(call.Span, p.next().span)
 			return call
 		}
@@ -1817,7 +2137,14 @@ func (p *parser) parseCall(name token) Value {
 			// Named default argument: env.string("APP_ENV", default "dev")
 			p.next()
 		}
-		call.Args = append(call.Args, p.parseValue())
+		arg := p.parseValue()
+		if idx < len(args) {
+			args[idx] = arg
+			idx++
+		} else {
+			args = append(args, arg)
+			idx = len(args)
+		}
 		p.skipNewlines()
 		if p.peek().kind == tokComma {
 			p.next()
@@ -1847,7 +2174,7 @@ func (p *parser) parseExprLine() Value {
 	if p.pos > 0 {
 		end = p.toks[p.pos-1].span
 	}
-	return &Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, end)}
+	return p.allocExpr(Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, end)})
 }
 
 func (p *parser) isExpressionLine() bool {
@@ -1891,50 +2218,118 @@ func (p *parser) isExpressionLine() bool {
 }
 
 func blockValue(name string, body []Node, sp Span) Value {
+	return (*parser)(nil).blockValue(name, body, sp)
+}
+
+func (p *parser) blockValue(name string, body []Node, sp Span) Value {
 	if name == "when" {
-		return buildCondition("all", body, sp)
+		return p.buildCondition("all", body, sp)
 	}
 	if name == "then" {
+		if p != nil {
+			return p.allocObject(Object{Fields: body, Span: sp})
+		}
 		return &Object{Fields: body, Span: sp}
 	}
 	if len(body) > 0 {
 		allObjects := true
-		objects := make([]Value, 0, len(body))
 		for _, n := range body {
-			if obj, ok := n.(*Object); ok {
-				objects = append(objects, obj)
-			} else {
+			if _, ok := n.(*Object); !ok {
 				allObjects = false
 				break
 			}
 		}
 		if allObjects {
+			var objects []Value
+			if p != nil {
+				objects = p.reserveValues(len(body))
+			} else {
+				objects = make([]Value, len(body))
+			}
+			for i, n := range body {
+				objects[i] = n.(*Object)
+			}
+			if p != nil {
+				return p.allocList(List{Items: objects, Span: sp})
+			}
 			return &List{Items: objects, Span: sp}
 		}
 	}
 	allBare := len(body) > 0
-	items := make([]Value, 0, len(body))
 	for _, n := range body {
 		a, ok := n.(*Assignment)
 		if !ok || a.Value == nil || a.Name == "" {
 			allBare = false
 			break
 		}
-		if ref, ok := a.Value.(*Reference); ok && ref.Path == "" {
-			items = append(items, &Literal{Type: "identifier", Data: a.Name, Span: a.Span})
-		} else {
+		if ref, ok := a.Value.(*Reference); !ok || ref.Path != "" {
 			allBare = false
 			break
 		}
 	}
 	if allBare {
+		var items []Value
+		if p != nil {
+			items = p.reserveValues(len(body))
+		} else {
+			items = make([]Value, len(body))
+		}
+		for i, n := range body {
+			a := n.(*Assignment)
+			if p != nil {
+				items[i] = p.allocLiteral(Literal{Type: "identifier", Data: boxedString(a.Name), Span: a.Span})
+			} else {
+				items[i] = &Literal{Type: "identifier", Data: boxedString(a.Name), Span: a.Span}
+			}
+		}
+		if p != nil {
+			return p.allocList(List{Items: items, Span: sp})
+		}
 		return &List{Items: items, Span: sp}
+	}
+	if p != nil {
+		return p.allocObject(Object{Fields: body, Span: sp})
 	}
 	return &Object{Fields: body, Span: sp}
 }
 
+// newCondition/newExpr allocate from the parser arenas, or on the heap when
+// called through the free buildCondition wrapper (nil parser).
+func (p *parser) newCondition(c Condition) *Condition {
+	if p != nil {
+		return p.allocCondition(c)
+	}
+	return &c
+}
+
+func (p *parser) newExpr(raw string, span Span) *Expr {
+	if p != nil {
+		return p.allocExpr(Expr{Raw: raw, Span: span})
+	}
+	return &Expr{Raw: raw, Span: span}
+}
+
 func buildCondition(op string, body []Node, sp Span) Value {
-	cond := &Condition{Op: op, Span: sp}
+	return (*parser)(nil).buildCondition(op, body, sp)
+}
+
+func (p *parser) buildCondition(op string, body []Node, sp Span) Value {
+	var children []*Condition
+	if p != nil {
+		// Reserve a segment of the condition-children arena.
+		start := len(p.condChildArena)
+		count := len(body) + 2
+		if cap(p.condChildArena)-start < count {
+			grown := make([]*Condition, start, start+count+8)
+			copy(grown, p.condChildArena)
+			p.condChildArena = grown
+		}
+		p.condChildArena = p.condChildArena[:start+count]
+		children = p.condChildArena[start : start : start+count]
+	} else {
+		children = make([]*Condition, 0, len(body))
+	}
+	cond := p.newCondition(Condition{Op: op, Span: sp})
 	for _, n := range body {
 		switch x := n.(type) {
 		case *Assignment:
@@ -1942,28 +2337,29 @@ func buildCondition(op string, body []Node, sp Span) Value {
 				// One line may carry several juxtaposed conditions:
 				// when { a >= 70 b < 0.9 } is two conditions, not one
 				// invalid expression.
-				for _, part := range splitJuxtaposedExprs(expr.Raw) {
-					cond.Children = append(cond.Children, &Condition{Op: "expr", Expr: &Expr{Raw: part, Span: expr.Span}, Span: expr.Span})
-				}
+				forEachJuxtaposedExpr(expr.Raw, func(part string) {
+					children = append(children, p.newCondition(Condition{Op: "expr", Expr: p.newExpr(part, expr.Span), Span: expr.Span}))
+				})
 			} else if strings.EqualFold(x.Name, "true") || strings.EqualFold(x.Name, "false") {
-				cond.Children = append(cond.Children, &Condition{Op: "expr", Expr: &Expr{Raw: strings.ToLower(x.Name), Span: x.Span}, Span: x.Span})
+				children = append(children, p.newCondition(Condition{Op: "expr", Expr: p.newExpr(strings.ToLower(x.Name), x.Span), Span: x.Span}))
 			} else if lit, ok := x.Value.(*Literal); ok && lit.Type == "bool" {
 				raw := "false"
 				if lit.Data == true {
 					raw = "true"
 				}
-				cond.Children = append(cond.Children, &Condition{Op: "expr", Expr: &Expr{Raw: raw, Span: lit.Span}, Span: lit.Span})
+				children = append(children, p.newCondition(Condition{Op: "expr", Expr: p.newExpr(raw, lit.Span), Span: lit.Span}))
 			}
 		case *Block:
 			if x.Type == "all" || x.Type == "any" || x.Type == "not" || x.Type == "none" {
-				if child, ok := buildCondition(x.Type, x.Body, x.Span).(*Condition); ok {
-					cond.Children = append(cond.Children, child)
+				if child, ok := p.buildCondition(x.Type, x.Body, x.Span).(*Condition); ok {
+					children = append(children, child)
 				}
 			}
 		}
 	}
-	if len(cond.Children) == 1 && op == "all" {
-		return cond.Children[0]
+	cond.Children = children
+	if len(children) == 1 && op == "all" {
+		return children[0]
 	}
 	return cond
 }
@@ -1973,11 +2369,18 @@ func buildCondition(op string, body []Node, sp Span) Value {
 // expression returns itself; unparseable input returns itself so the
 // validator reports the original error.
 func splitJuxtaposedExprs(raw string) []string {
+	var parts []string
+	forEachJuxtaposedExpr(raw, func(part string) { parts = append(parts, part) })
+	return parts
+}
+
+func forEachJuxtaposedExpr(raw string, fn func(string)) {
 	toks, err := exprTokens(raw)
 	if err != nil || len(toks) == 0 {
-		return []string{raw}
+		fn(raw)
+		return
 	}
-	var parts []string
+	count := 0
 	pos := 0
 	for pos < len(toks) {
 		for pos < len(toks) && toks[pos].kind == tokNewline {
@@ -1988,23 +2391,32 @@ func splitJuxtaposedExprs(raw string) []string {
 		}
 		ep := &exprParser{toks: toks, pos: pos, opts: defaultEvalOptions(), checkOnly: true}
 		if _, err := ep.parseExpr(0); err != nil {
-			return []string{raw}
+			if count == 0 {
+				fn(raw)
+			}
+			return
 		}
 		if ep.pos <= pos {
-			return []string{raw}
+			if count == 0 {
+				fn(raw)
+			}
+			return
 		}
 		start := toks[pos].span.Start.Offset
 		end := toks[ep.pos-1].span.End.Offset
 		if start < 0 || end > len(raw) || start >= end {
-			return []string{raw}
+			if count == 0 {
+				fn(raw)
+			}
+			return
 		}
-		parts = append(parts, raw[start:end])
+		fn(raw[start:end])
+		count++
 		pos = ep.pos
 	}
-	if len(parts) == 0 {
-		return []string{raw}
+	if count == 0 {
+		fn(raw)
 	}
-	return parts
 }
 
 func parseNumber(t token) Value {
@@ -2017,10 +2429,22 @@ func parseNumber(t token) Value {
 // parseNumber keeps the old signature for expression evaluation; the document
 // parser uses this checked form so bad literals are diagnostics.
 func parseNumberChecked(t token) (Value, *Diagnostic) {
+	lit := &Literal{}
+	diag := parseNumberCheckedInto(t, lit)
+	return lit, diag
+}
+
+// parseNumberCheckedInto fills out with the parsed literal, letting the
+// document parser allocate numeric literals from its arena.
+func parseNumberCheckedInto(t token, out *Literal) *Diagnostic {
 	raw := t.text
-	invalid := func(reason string) (Value, *Diagnostic) {
-		return &Literal{Type: "null", Raw: raw, Data: nil, Span: t.span},
-			&Diagnostic{Severity: "error", Code: CodeInvalidLiteral, Message: fmt.Sprintf("invalid literal %q: %s", raw, reason), Span: t.span}
+	invalid := func(reason string) *Diagnostic {
+		*out = Literal{Type: "null", Raw: raw, Data: nil, Span: t.span}
+		return &Diagnostic{Severity: "error", Code: CodeInvalidLiteral, Message: fmt.Sprintf("invalid literal %q: %s", raw, reason), Span: t.span}
+	}
+	ok := func(typ string, data any) *Diagnostic {
+		*out = Literal{Type: typ, Raw: raw, Data: data, Span: t.span}
+		return nil
 	}
 	if looksDateTime(raw) {
 		typ := "date"
@@ -2031,7 +2455,7 @@ func parseNumberChecked(t token) (Value, *Diagnostic) {
 		}
 		for _, layout := range layouts {
 			if _, err := time.Parse(layout, raw); err == nil {
-				return &Literal{Type: typ, Raw: raw, Data: raw, Span: t.span}, nil
+				return ok(typ, raw)
 			}
 		}
 		return invalid("not a valid " + typ)
@@ -2040,7 +2464,7 @@ func parseNumberChecked(t token) (Value, *Diagnostic) {
 	if strings.Count(raw, ":") >= 1 && !strings.ContainsAny(raw, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") {
 		for _, layout := range []string{"15:04:05", "15:04"} {
 			if _, err := time.Parse(layout, raw); err == nil {
-				return &Literal{Type: "time", Raw: raw, Data: raw, Span: t.span}, nil
+				return ok("time", raw)
 			}
 		}
 		return invalid("not a valid time")
@@ -2068,7 +2492,7 @@ func parseNumberChecked(t token) (Value, *Diagnostic) {
 			if neg {
 				i = -i
 			}
-			return &Literal{Type: "int", Raw: raw, Data: i, Span: t.span}, nil
+			return ok("int", i)
 		}
 	}
 	// Split leading numeric part from a unit suffix. An exponent belongs to
@@ -2118,10 +2542,10 @@ func parseNumberChecked(t token) (Value, *Diagnostic) {
 	num, unit := clean[:i], clean[i:]
 	if unit != "" {
 		if isByteUnit(unit) {
-			return &Literal{Type: "bytes", Raw: raw, Data: raw, Span: t.span}, nil
+			return ok("bytes", raw)
 		}
 		if isDurationUnit(unit) || isDurationLiteral(clean) {
-			return &Literal{Type: "duration", Raw: raw, Data: raw, Span: t.span}, nil
+			return ok("duration", raw)
 		}
 		return invalid(fmt.Sprintf("unknown unit %q (durations use ns/us/ms/s/m/h/d/w, sizes use B/KB/MB/GB/TB/KiB/MiB/GiB/TiB)", unit))
 	}
@@ -2130,13 +2554,13 @@ func parseNumberChecked(t token) (Value, *Diagnostic) {
 		if err != nil {
 			return invalid("malformed or out-of-range float")
 		}
-		return &Literal{Type: "float", Raw: raw, Data: f, Span: t.span}, nil
+		return ok("float", f)
 	}
 	n, err := strconv.ParseInt(num, 10, 64)
 	if err != nil {
 		return invalid("integer out of range")
 	}
-	return &Literal{Type: "int", Raw: raw, Data: n, Span: t.span}, nil
+	return ok("int", n)
 }
 
 func validUnderscores(raw string) bool {
@@ -2231,16 +2655,27 @@ func (p *parser) collectRef(first token) string {
 	if p.peek().kind != tokDot {
 		return first.text
 	}
-	var b strings.Builder
-	b.Grow(len(first.text) + 32)
-	b.WriteString(first.text)
+	// Contiguous dotted paths slice the source directly: no allocation and
+	// no builder. Spaced paths (a . b) fall back to joining segments.
+	start := first.span.Start.Offset
+	end := first.span.End.Offset
+	contiguous := true
+	name := first.text
 	for p.peek().kind == tokDot {
-		p.next()
-		seg := p.expect(tokIdent, "expected reference segment").text
-		b.WriteByte('.')
-		b.WriteString(seg)
+		dot := p.next()
+		seg := p.expect(tokIdent, "expected reference segment")
+		if dot.span.Start.Offset != end || seg.span.Start.Offset != dot.span.End.Offset {
+			contiguous = false
+		}
+		end = seg.span.End.Offset
+		if !contiguous {
+			name += "." + seg.text
+		}
 	}
-	return b.String()
+	if contiguous && start >= 0 && end <= len(p.source) && start < end {
+		return p.source[start:end]
+	}
+	return name
 }
 
 func (p *parser) skipNewlines() {

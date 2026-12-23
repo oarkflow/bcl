@@ -322,7 +322,7 @@ func (p *ExpressionProgram) Eval(vars map[string]any, opts *EvalOptions) (any, e
 		return nil, fmt.Errorf("expression nesting depth %d exceeds limit %d", p.depth, opts.MaxDepth)
 	}
 	if p.scalar {
-		return p.evalVMScalar(vars, opts)
+		return p.evalVMScalar(vars, opts.maxSteps())
 	}
 	return p.evalVM(vars, opts)
 }
@@ -343,10 +343,12 @@ func isScalarProgram(code []exprInstr) bool {
 
 // evalVMScalar runs scalar programs on a fixed stack array with no slice
 // header, so the stack itself does not escape to the heap.
-func (p *ExpressionProgram) evalVMScalar(vars map[string]any, opts *EvalOptions) (any, error) {
+func (p *ExpressionProgram) evalVMScalar(vars map[string]any, maxSteps int) (any, error) {
 	var stack [8]any
 	sp := 0
-	maxSteps := opts.maxSteps()
+	if maxSteps <= 0 {
+		maxSteps = defaultMaxExprSteps
+	}
 	steps := 0
 	for pc := 0; pc < len(p.Instr); pc++ {
 		steps++
@@ -435,13 +437,34 @@ func (p *ExpressionProgram) evalVMScalar(vars map[string]any, opts *EvalOptions)
 				pc = in.n - 1
 			}
 		default:
-			return p.evalVM(vars, opts)
+			return p.evalVM(vars, defaultEvalOptions())
 		}
 	}
 	if sp == 0 {
 		return nil, nil
 	}
 	return stack[sp-1], nil
+}
+
+// evalBool evaluates a compiled program as a boolean. Scalar programs (no
+// calls) need no EvalOptions at all, so the decision hot path allocates
+// nothing per rule; other programs go through Eval with caller options.
+func (p *ExpressionProgram) evalBool(vars map[string]any, opts *EvalOptions) (bool, error) {
+	if p.scalar && len(p.Instr) > 0 {
+		if opts != nil && opts.MaxDepth > 0 && p.depth > opts.MaxDepth {
+			return false, fmt.Errorf("expression nesting depth %d exceeds limit %d", p.depth, opts.MaxDepth)
+		}
+		v, err := p.evalVMScalar(vars, opts.maxSteps())
+		if err != nil {
+			return false, err
+		}
+		return truthy(v), nil
+	}
+	v, err := p.Eval(vars, opts)
+	if err != nil {
+		return false, err
+	}
+	return truthy(v), nil
 }
 
 func (p *ExpressionProgram) evalVM(vars map[string]any, opts *EvalOptions) (any, error) {

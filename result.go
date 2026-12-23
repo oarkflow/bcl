@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oarkflow/convert"
@@ -410,15 +411,19 @@ func collectCapabilities(n *Normalized) map[string]any {
 }
 
 func evalNormalizedCondition(cond map[string]any, input map[string]any, opts *Options) (bool, error) {
+	return evalNormalizedConditionCached(cond, input, opts, nil)
+}
+
+func evalNormalizedConditionCached(cond map[string]any, input map[string]any, opts *Options, state *decisionProgramState) (bool, error) {
 	op, _ := cond["op"].(string)
 	if expr, ok := cond["expr"].(string); ok {
-		return evalExprBool(expr, input, opts)
+		return evalExprBoolCached(expr, input, opts, state)
 	}
 	children, _ := cond["children"].([]any)
 	switch op {
 	case "all", "":
 		for _, raw := range children {
-			ok, err := evalNormalizedCondition(raw.(map[string]any), input, opts)
+			ok, err := evalNormalizedConditionCached(raw.(map[string]any), input, opts, state)
 			if err != nil || !ok {
 				return ok, err
 			}
@@ -426,7 +431,7 @@ func evalNormalizedCondition(cond map[string]any, input map[string]any, opts *Op
 		return true, nil
 	case "any":
 		for _, raw := range children {
-			ok, err := evalNormalizedCondition(raw.(map[string]any), input, opts)
+			ok, err := evalNormalizedConditionCached(raw.(map[string]any), input, opts, state)
 			if err != nil {
 				return false, err
 			}
@@ -439,11 +444,11 @@ func evalNormalizedCondition(cond map[string]any, input map[string]any, opts *Op
 		if len(children) == 0 {
 			return true, nil
 		}
-		ok, err := evalNormalizedCondition(children[0].(map[string]any), input, opts)
+		ok, err := evalNormalizedConditionCached(children[0].(map[string]any), input, opts, state)
 		return !ok, err
 	case "none":
 		for _, raw := range children {
-			ok, err := evalNormalizedCondition(raw.(map[string]any), input, opts)
+			ok, err := evalNormalizedConditionCached(raw.(map[string]any), input, opts, state)
 			if err != nil {
 				return false, err
 			}
@@ -530,10 +535,16 @@ func evalOptionsFrom(opts *Options, vars map[string]any) *EvalOptions {
 }
 
 func evalExprBool(expr string, input map[string]any, opts *Options) (bool, error) {
-	if ok, handled, err := evalSimpleExprBool(expr, input); handled {
-		return ok, err
-	}
-	eopts := EvalOptions{Variables: input}
+	return evalExprBoolCached(expr, input, opts, nil)
+}
+
+var evalOptionsPool = sync.Pool{New: func() any { return &EvalOptions{} }}
+
+// pooledEvalOptions borrows an EvalOptions for one evaluation. Building one
+// per rule was exactly one heap allocation per rule on the decision path.
+func pooledEvalOptions(opts *Options, vars map[string]any) *EvalOptions {
+	eopts := evalOptionsPool.Get().(*EvalOptions)
+	*eopts = EvalOptions{Variables: vars}
 	if opts != nil {
 		eopts.AllowHash = opts.AllowHash
 		eopts.AllowEncoding = opts.AllowEncoding
@@ -541,18 +552,111 @@ func evalExprBool(expr string, input map[string]any, opts *Options) (bool, error
 		eopts.Functions = opts.EvalFunctions
 		eopts.Now = opts.Now
 	}
-	v, err := EvalExpr(expr, &eopts)
+	return eopts
+}
+
+func releaseEvalOptions(eopts *EvalOptions) {
+	*eopts = EvalOptions{}
+	evalOptionsPool.Put(eopts)
+}
+
+func evalExprBoolCached(expr string, input map[string]any, opts *Options, state *decisionProgramState) (bool, error) {
+	// Program-cached compiled conditions avoid the global cache lookup, the
+	// simple-operator string scan, and the recompile check on every rule of
+	// every evaluation. Scalar programs allocate nothing; the rest borrow
+	// pooled options. The simple path remains for uncached/uncompilable
+	// expressions, where its semantics are the fallback.
+	if prog := state.compiledCondition(expr); prog != nil {
+		if prog.scalar {
+			return prog.evalBool(input, nil)
+		}
+		eopts := pooledEvalOptions(opts, input)
+		ok, err := prog.evalBool(input, eopts)
+		releaseEvalOptions(eopts)
+		return ok, err
+	}
+	if ok, handled, err := evalSimpleExprBool(expr, input); handled {
+		return ok, err
+	}
+	eopts := pooledEvalOptions(opts, input)
+	v, err := EvalExpr(expr, eopts)
+	releaseEvalOptions(eopts)
 	if err != nil {
 		return false, err
 	}
 	return truthy(v), nil
 }
 
+// lowerASCII lowercases ASCII text without allocating when it is already
+// lowercase. Non-ASCII input falls back to strings.ToLower, whose result
+// may differ in byte length; callers that slice by index must check.
+func lowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+var simpleBetweenOps = []struct {
+	name  string
+	isNot bool
+}{
+	{" not between ", true},
+	{" not_between ", true},
+	{" between ", false},
+}
+
+var simpleExprOps = []string{
+	" not_in ", " not in ",
+	" not_like ", " not like ",
+	" like ",
+	" not_ilike ", " not ilike ",
+	" ilike ",
+	" not_matches ", " not matches ",
+	" matches ",
+	" not_contains ", " not contains ",
+	" contains ",
+	" not_has_any ", " not has_any ",
+	" has_any ",
+	" not_has_all ", " not has_all ",
+	" has_all ",
+	" not_has ", " not has ",
+	" has ",
+	" not_starts_with ", " not starts_with ", " not_startswith ",
+	" starts_with ", " startswith ",
+	" not_ends_with ", " not ends_with ", " not_endswith ",
+	" ends_with ", " endswith ",
+	" is not ", " is_not ",
+	" is ",
+	" equals ", " not_equals ",
+	" greater_or_equal ", " less_or_equal ",
+	" greater_than ", " less_than ",
+	" == ", " != ", " >= ", " <= ", " > ", " < ",
+	" in ",
+}
+
 func evalSimpleExprBool(expr string, input map[string]any) (bool, bool, error) {
 	if strings.HasPrefix(expr, "match ") || strings.HasPrefix(expr, "match(") {
 		return false, false, nil
 	}
-	exprLower := strings.ToLower(expr)
+	// Simple operands never contain calls or grouping; an expression with
+	// parentheses belongs to the general evaluator. Bail before scanning.
+	if strings.Contains(expr, "(") {
+		return false, false, nil
+	}
+	exprLower := lowerASCII(expr)
 	if len(exprLower) != len(expr) {
 		// Unicode lowercasing changed byte length; indexes into exprLower
 		// would not slice expr safely. Use the general evaluator.
@@ -560,19 +664,12 @@ func evalSimpleExprBool(expr string, input map[string]any) (bool, bool, error) {
 	}
 
 	// Range checks: between / not between
-	for _, bOp := range []struct {
-		name  string
-		isNot bool
-	}{
-		{" not between ", true},
-		{" not_between ", true},
-		{" between ", false},
-	} {
+	for _, bOp := range simpleBetweenOps {
 		idx := strings.Index(exprLower, bOp.name)
 		if idx >= 0 {
 			leftRaw := strings.TrimSpace(expr[:idx])
 			restRaw := strings.TrimSpace(expr[idx+len(bOp.name):])
-			idxAnd := strings.Index(strings.ToLower(restRaw), " and ")
+			idxAnd := strings.Index(lowerASCII(restRaw), " and ")
 			if idxAnd >= 0 {
 				loRaw := strings.TrimSpace(restRaw[:idxAnd])
 				hiRaw := strings.TrimSpace(restRaw[idxAnd+5:])
@@ -592,34 +689,7 @@ func evalSimpleExprBool(expr string, input map[string]any) (bool, bool, error) {
 		}
 	}
 
-	for _, op := range []string{
-		" not_in ", " not in ",
-		" not_like ", " not like ",
-		" like ",
-		" not_ilike ", " not ilike ",
-		" ilike ",
-		" not_matches ", " not matches ",
-		" matches ",
-		" not_contains ", " not contains ",
-		" contains ",
-		" not_has_any ", " not has_any ",
-		" has_any ",
-		" not_has_all ", " not has_all ",
-		" has_all ",
-		" not_has ", " not has ",
-		" has ",
-		" not_starts_with ", " not starts_with ", " not_startswith ",
-		" starts_with ", " startswith ",
-		" not_ends_with ", " not ends_with ", " not_endswith ",
-		" ends_with ", " endswith ",
-		" is not ", " is_not ",
-		" is ",
-		" equals ", " not_equals ",
-		" greater_or_equal ", " less_or_equal ",
-		" greater_than ", " less_than ",
-		" == ", " != ", " >= ", " <= ", " > ", " < ",
-		" in ",
-	} {
+	for _, op := range simpleExprOps {
 		idx := strings.Index(exprLower, op)
 		if idx < 0 {
 			continue

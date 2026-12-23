@@ -44,6 +44,16 @@ semantic versioning once a first tagged release is cut.
 - Modern Go API: `CompileContext`, `Program`, `CompileOptions` with
   capabilities, generic `DecodeNormalized[T]`.
 
+- WASM build (`wasm/`, JS `globalThis.bcl`), OCI registry module fetch
+  (`oci://` sources with digest verification), TypeScript and Python SDKs
+  (`sdk/`), `@merge(...)` overlay annotations, document `fn`/`let` inside
+  decision conditions, scorecards inside decision documents
+  (`CompileDecisionSource`), near-spec TOML/YAML with round-trip fidelity.
+- Performance: parse 151→30 allocs/op, compile 575→156, decision
+  1,000-rule explain-on 13,752→1,018 allocs/op, explain-off 1 alloc/op,
+  expression/condition evaluation 0 allocs/op (shared-VM measurements;
+  boxed-string interning is a warm-cache effect, cold compile ~237 allocs).
+
 ### Fixed
 
 - Unknown schema types, named-schema refs and compositions no longer pass

@@ -1,14 +1,14 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "target": "ES2022",
     "lib": ["ES2022", "DOM"],
-    "strict": true,
-    "declaration": true,
     "outDir": "dist",
     "rootDir": "src",
-    "skipLibCheck": true
+    "declaration": true,
+    "strict": true,
+    "sourceMap": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src"]
 }

@@ -9,10 +9,8 @@ overlay "base" {
 overlay "production" {
   extends "base"
   server { workers 16 }
+  @ merge(append_unique)
   features ["audit-log"]
+  @ merge(by_id)
   endpoints [{ id "api" timeout 2 }]
-  merge {
-    features append_unique
-    endpoints by_id
-  }
 }

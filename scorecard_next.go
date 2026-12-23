@@ -172,6 +172,41 @@ func CompileScorecard(doc *Document) (*Scorecard, error) {
 	if found == nil {
 		return nil, fmt.Errorf("no scorecard block found")
 	}
+	return scorecardFromBlock(found)
+}
+
+// compileScorecardsFromDocument builds every AST-shaped scorecard block in
+// a parsed document (the row DSL form needs CompileDecisionSource).
+func compileScorecardsFromDocument(doc *Document) ([]*Scorecard, []Diagnostic) {
+	if doc == nil {
+		return nil, nil
+	}
+	var out []*Scorecard
+	var diags []Diagnostic
+	var walk func(nodes []Node)
+	walk = func(nodes []Node) {
+		for _, n := range nodes {
+			b, ok := n.(*Block)
+			if !ok {
+				continue
+			}
+			if b.Type == "scorecard" {
+				card, err := scorecardFromBlock(b)
+				if err != nil {
+					diags = append(diags, Diagnostic{Severity: "error", Message: err.Error(), Span: b.Span})
+				} else {
+					out = append(out, card)
+				}
+				continue
+			}
+			walk(b.Body)
+		}
+	}
+	walk(doc.Items)
+	return out, diags
+}
+
+func scorecardFromBlock(found *Block) (*Scorecard, error) {
 	card := &Scorecard{ID: found.ID}
 	for _, n := range found.Body {
 		switch x := n.(type) {
@@ -315,6 +350,10 @@ func (s *Scorecard) Evaluate(input map[string]any) (*ScorecardResult, error) {
 // (capabilities, host functions, clock). StrictFunctions is forced on so
 // an unknown function in a condition is an error, not a silent pass.
 func (s *Scorecard) EvaluateWithOptions(input map[string]any, opts *EvalOptions) (*ScorecardResult, error) {
+	return s.evaluateWithState(input, opts, nil)
+}
+
+func (s *Scorecard) evaluateWithState(input map[string]any, opts *EvalOptions, state *decisionProgramState) (*ScorecardResult, error) {
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
@@ -335,7 +374,13 @@ func (s *Scorecard) EvaluateWithOptions(input map[string]any, opts *EvalOptions)
 		for _, row := range ch.Rows {
 			matched := row.Condition == "_"
 			if !matched {
-				v, err := EvalExpr(row.Condition, &evalOpts)
+				var v any
+				var err error
+				if prog := state.compiledCondition(row.Condition); prog != nil {
+					v, err = prog.Eval(input, &evalOpts)
+				} else {
+					v, err = EvalExpr(row.Condition, &evalOpts)
+				}
 				if err != nil {
 					return nil, fmt.Errorf("scorecard %q characteristic %q condition %q: %w", s.ID, ch.Name, row.Condition, err)
 				}
@@ -984,4 +1029,84 @@ func SortedScorecardIDs(cards []*Scorecard) []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// extractScorecards removes top-level (and module-level) scorecard blocks
+// from src, returning the parsed cards and a blanked copy of the source in
+// which every scorecard byte except newlines is replaced by a space. Line
+// and column positions of everything else are therefore unchanged, so
+// diagnostics from parsing the remainder point at the original source.
+// Scorecard-shaped text inside strings, comments, or nested blocks is left
+// alone.
+func extractScorecards(src []byte) ([]*Scorecard, []byte, error) {
+	text := string(src)
+	blanked := []byte(text)
+	var cards []*Scorecard
+	seen := map[string]bool{}
+	depth := 0
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		switch {
+		case c == '"' || c == '\'' || c == '`':
+			i = skipScorecardString(text, i)
+			continue
+		case c == '#' || (c == '/' && i+1 < len(text) && text[i+1] == '/'):
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+			continue
+		case c == '{':
+			depth++
+			i++
+			continue
+		case c == '}':
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if depth <= 1 && strings.HasPrefix(text[i:], "scorecard") &&
+			(i == 0 || !isScorecardIdentByte(text[i-1])) &&
+			indexScorecardKeyword(text, i) == i {
+			card, next, err := parseScorecardAt(text, i)
+			if err != nil {
+				return nil, nil, err
+			}
+			if seen[card.ID] {
+				return nil, nil, fmt.Errorf("duplicate scorecard %q", card.ID)
+			}
+			seen[card.ID] = true
+			cards = append(cards, card)
+			for j := i; j < next && j < len(blanked); j++ {
+				if blanked[j] != '\n' {
+					blanked[j] = ' '
+				}
+			}
+			i = next
+			continue
+		}
+		i++
+	}
+	return cards, blanked, nil
+}
+
+func skipScorecardString(text string, i int) int {
+	quote := text[i]
+	i++
+	for i < len(text) {
+		if text[i] == '\\' && quote != '`' {
+			i += 2
+			continue
+		}
+		if text[i] == quote {
+			return i + 1
+		}
+		if text[i] == '\n' && quote != '`' {
+			return i
+		}
+		i++
+	}
+	return i
 }

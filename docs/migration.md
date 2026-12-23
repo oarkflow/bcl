@@ -47,7 +47,6 @@ provenance (`Program.Provenance().Explain("server.workers")`).
 `MigrateDocument` stamps `edition`/`version` and refuses unsupported targets
 without mutating the document.
 
-Known limits: document `fn`/`let` are not yet visible inside decision rule
-conditions; scorecards are parsed via `ParseScorecard` rather than mixed into
-decision documents; `@merge(...)` annotations are not parsed (use the
-`merge {}` block inside an overlay).
+Document `fn`/`let` are visible inside decision conditions, scorecards mix
+into decision documents via `CompileDecisionSource`, and overlays accept
+`@merge(strategy)` annotations as well as the `merge {}` block.

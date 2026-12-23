@@ -121,6 +121,26 @@ func DecisionProgramHash(program *DecisionProgram) string {
 	}
 	projection["gates"] = gates
 
+	if len(program.Scorecards) > 0 {
+		projection["scorecards"] = program.Scorecards
+	}
+	if state := program.state; state != nil {
+		if len(state.functions) > 0 {
+			fns := map[string]any{}
+			for name, decl := range state.functions {
+				params := make([]any, 0, len(decl.params))
+				for _, param := range decl.params {
+					params = append(params, map[string]any{"name": param.Name, "type": param.Type})
+				}
+				fns[name] = map[string]any{"params": params, "return_type": decl.returnType, "body": decl.body}
+			}
+			projection["functions"] = fns
+		}
+		if len(state.lets) > 0 {
+			projection["lets"] = state.lets
+		}
+	}
+
 	payload, err := json.Marshal(projection)
 	if err != nil {
 		// Non-JSON values can only arrive via hand-built programs; fall back to
@@ -910,4 +930,549 @@ func verifyCounterfactual(ctx context.Context, program *DecisionProgram, decisio
 		return false
 	}
 	return result.Effect != originalEffect
+}
+
+// ---------------------------------------------------------------------------
+// Document functions, lets, scorecards and compiled-condition caching.
+//
+// A decision document may declare pure `fn`s and immutable `let`s at the top
+// level (or inside a module block). They are collected at compile time from
+// the AST — Normalized.Functions metadata is the fallback for programs whose
+// AST is unavailable (imports, hand-built normalized documents) — and wired
+// into every condition evaluation path: decision rules, ranking rules, score
+// expressions and gates (which evaluate decisions). Lets are evaluated once,
+// sequentially, at compile time; Normalized does not emit lets, so the AST is
+// the only source for them. A let is visible in conditions unless the input
+// provides a fact with the same name (facts win, like constants). Inside a
+// document function body the let is lexical and wins over input facts;
+// arguments win over lets.
+// ---------------------------------------------------------------------------
+
+type documentFunction struct {
+	name       string
+	params     []FnParam
+	returnType string
+	body       string
+	prog       *ExpressionProgram
+	span       Span
+}
+
+// decisionProgramState holds compiled, immutable-after-build program data
+// behind a pointer so DecisionProgram values can be copied without copying
+// a mutex. The condition cache is the only mutable part and is sync-safe.
+type decisionProgramState struct {
+	functions map[string]*documentFunction
+	lets      map[string]any
+	// fnTable is the depth-0 EvalFunction table for document functions,
+	// built once and shared by every evaluation that needs nothing else.
+	fnTable map[string]EvalFunction
+
+	// condCache/explainCache are sync.Maps: read-mostly, and parallel batch
+	// evaluation must not serialize on an RWMutex atomic per rule.
+	condCache    sync.Map // string -> *ExpressionProgram
+	explainCache sync.Map // string -> *explainTemplate
+}
+
+func (p *DecisionProgram) ensureState() *decisionProgramState {
+	if p == nil {
+		return nil
+	}
+	if p.state == nil {
+		p.state = &decisionProgramState{}
+		// Programs built by hand (or from a Normalized document only) still
+		// get document functions from Normalized.Functions metadata.
+		if p.Normalized != nil {
+			p.state.functions = documentFunctionsFromNormalized(p.Normalized)
+			p.state.fnTable = p.state.functionTable(0, nil)
+		}
+	}
+	return p.state
+}
+
+func (s *decisionProgramState) hasFunctions() bool {
+	return s != nil && len(s.functions) > 0
+}
+
+func (s *decisionProgramState) hasLets() bool {
+	return s != nil && len(s.lets) > 0
+}
+
+// compiledCondition returns the cached compiled program for a condition
+// expression, compiling and caching it on first use. Compile errors are not
+// cached; the caller falls back to EvalExpr so the error surfaces identically.
+func (s *decisionProgramState) compiledCondition(expr string) *ExpressionProgram {
+	if s == nil {
+		return nil
+	}
+	if cached, ok := s.condCache.Load(expr); ok {
+		return cached.(*ExpressionProgram)
+	}
+	compiled, err := CompileExpression(expr)
+	if err != nil {
+		return nil
+	}
+	if existing, loaded := s.condCache.LoadOrStore(expr, compiled); loaded {
+		return existing.(*ExpressionProgram)
+	}
+	return compiled
+}
+
+// precompileConditions compiles every rule/ranking condition expression once
+// at program build time so evaluation never pays compile or cache-miss cost.
+func (s *decisionProgramState) precompileConditions(prog *DecisionProgram) {
+	if s == nil || prog == nil {
+		return
+	}
+	var walkCond func(cond map[string]any)
+	walkCond = func(cond map[string]any) {
+		if cond == nil {
+			return
+		}
+		if expr, ok := cond["expr"].(string); ok && expr != "" {
+			s.compiledCondition(expr)
+		}
+		if children, ok := cond["children"].([]any); ok {
+			for _, raw := range children {
+				if child, ok := raw.(map[string]any); ok {
+					walkCond(child)
+				}
+			}
+		}
+	}
+	for _, def := range prog.Decisions {
+		if def == nil {
+			continue
+		}
+		for _, rule := range def.Rules {
+			walkCond(rule.Condition)
+		}
+	}
+	for _, ranking := range prog.Rankings {
+		if ranking == nil {
+			continue
+		}
+		for _, rule := range ranking.Rules {
+			walkCond(rule.Condition)
+		}
+	}
+	for _, card := range prog.Scorecards {
+		if card == nil {
+			continue
+		}
+		for _, ch := range card.Characteristics {
+			for _, row := range ch.Rows {
+				if row.Condition != "" && row.Condition != "_" {
+					s.compiledCondition(row.Condition)
+				}
+			}
+		}
+	}
+}
+
+// functionTable builds the EvalFunction table for document functions at a
+// given call depth, merged over host functions (host entries with the same
+// name are shadowed by document functions, matching compile-time scoping
+// where the document declaration is innermost). Depth is captured per table
+// so recursion is limited per call chain, not globally: parallel evaluations
+// never interfere.
+func (s *decisionProgramState) functionTable(depth int, host map[string]EvalFunction) map[string]EvalFunction {
+	if !s.hasFunctions() {
+		return host
+	}
+	if depth == 0 && host == nil && s.fnTable != nil {
+		return s.fnTable
+	}
+	out := make(map[string]EvalFunction, len(host)+len(s.functions))
+	for name, fn := range host {
+		out[name] = fn
+	}
+	for name, decl := range s.functions {
+		decl := decl
+		out[name] = func(args []any, opts *EvalOptions) (any, error) {
+			return s.invokeDocumentFunction(decl, args, opts, depth)
+		}
+	}
+	return out
+}
+
+func (s *decisionProgramState) invokeDocumentFunction(decl *documentFunction, args []any, opts *EvalOptions, depth int) (any, error) {
+	if len(args) != len(decl.params) {
+		return nil, fmt.Errorf("function %q requires %d arguments, got %d", decl.name, len(decl.params), len(args))
+	}
+	for i, param := range decl.params {
+		if param.Type != "" && !valueMatchesParamType(args[i], param.Type) {
+			return nil, fmt.Errorf("function %q argument %q must be %s, got %T", decl.name, param.Name, param.Type, args[i])
+		}
+	}
+	if depth >= maxFnCallDepth {
+		return nil, fmt.Errorf("function call depth exceeds limit %d (recursive function %q?)", maxFnCallDepth, decl.name)
+	}
+	// Body scope: input facts, then lexical lets, then arguments.
+	vars := map[string]any{}
+	if opts != nil {
+		for k, v := range opts.Variables {
+			vars[k] = v
+		}
+	}
+	for k, v := range s.lets {
+		vars[k] = v
+	}
+	for i, param := range decl.params {
+		vars[param.Name] = args[i]
+	}
+	bodyOpts := EvalOptions{Variables: vars}
+	if opts != nil {
+		// Capabilities are inherited exactly as granted to the evaluation;
+		// a document function cannot widen them.
+		bodyOpts.AllowHash = opts.AllowHash
+		bodyOpts.AllowEncoding = opts.AllowEncoding
+		bodyOpts.AllowTime = opts.AllowTime
+		bodyOpts.AllowRandom = opts.AllowRandom
+		bodyOpts.StrictFunctions = opts.StrictFunctions
+		bodyOpts.MaxSteps = opts.MaxSteps
+		bodyOpts.MaxDepth = opts.MaxDepth
+		bodyOpts.Now = opts.Now
+	}
+	// Host functions stay callable; document functions rebind at depth+1.
+	var host map[string]EvalFunction
+	if opts != nil {
+		for name, fn := range opts.Functions {
+			if _, isDoc := s.functions[name]; !isDoc {
+				if host == nil {
+					host = map[string]EvalFunction{}
+				}
+				host[name] = fn
+			}
+		}
+	}
+	bodyOpts.Functions = s.functionTable(depth+1, host)
+	var (
+		v   any
+		err error
+	)
+	if decl.prog != nil {
+		v, err = decl.prog.Eval(vars, &bodyOpts)
+	} else {
+		v, err = EvalExpr(decl.body, &bodyOpts)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("in function %q: %w", decl.name, err)
+	}
+	if decl.returnType != "" && !valueMatchesParamType(v, decl.returnType) {
+		return nil, fmt.Errorf("function %q must return %s, got %T", decl.name, decl.returnType, v)
+	}
+	return v, nil
+}
+
+func documentFunctionsFromNormalized(n *Normalized) map[string]*documentFunction {
+	if n == nil || len(n.Functions) == 0 {
+		return nil
+	}
+	out := map[string]*documentFunction{}
+	for name, raw := range n.Functions {
+		meta, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		decl := &documentFunction{name: name, body: scalarString(meta["body"]), returnType: scalarString(meta["return_type"])}
+		if params, ok := meta["params"].([]any); ok {
+			for _, rawParam := range params {
+				if pm, ok := rawParam.(map[string]any); ok {
+					decl.params = append(decl.params, FnParam{Name: scalarString(pm["name"]), Type: scalarString(pm["type"])})
+				}
+			}
+		}
+		if decl.body == "" {
+			continue
+		}
+		decl.prog, _ = CompileExpression(decl.body)
+		out[name] = decl
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// collectDocumentScope gathers top-level (and module-level) fn/let
+// declarations from the AST and evaluates lets sequentially. Diagnostics for
+// duplicate functions and failing let values are appended to the builder.
+func (b *decisionBuilder) collectDocumentScope(prog *DecisionProgram, nodes []Node) {
+	state := prog.ensureState()
+	astFunctions := map[string]bool{}
+	var lets []*LetDecl
+	var walk func(nodes []Node)
+	walk = func(nodes []Node) {
+		for _, n := range nodes {
+			switch x := n.(type) {
+			case *FnDecl:
+				if state.functions == nil {
+					state.functions = map[string]*documentFunction{}
+				}
+				if astFunctions[x.Name] {
+					b.diags = append(b.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate function %q", x.Name), Span: x.Span})
+					continue
+				}
+				astFunctions[x.Name] = true
+				decl := &documentFunction{name: x.Name, params: x.Params, returnType: x.ReturnType, body: x.Body, span: x.Span}
+				decl.prog, _ = CompileExpression(x.Body)
+				state.functions[x.Name] = decl
+			case *LetDecl:
+				lets = append(lets, x)
+			case *Block:
+				if x.Type == "module" {
+					walk(x.Body)
+				}
+			}
+		}
+	}
+	walk(nodes)
+	// Fall back to Normalized.Functions for declarations the AST walk did
+	// not see (resolved imports).
+	if prog.Normalized != nil {
+		for name, decl := range documentFunctionsFromNormalized(prog.Normalized) {
+			if state.functions == nil {
+				state.functions = map[string]*documentFunction{}
+			}
+			if _, ok := state.functions[name]; !ok {
+				state.functions[name] = decl
+			}
+		}
+	}
+	state.fnTable = state.functionTable(0, nil)
+	if len(lets) == 0 {
+		return
+	}
+	state.lets = map[string]any{}
+	vars := map[string]any{}
+	for k, v := range prog.Constants {
+		vars[k] = v
+	}
+	evalOpts := &EvalOptions{
+		Variables:     vars,
+		Functions:     state.functionTable(0, b.opts.EvalFunctions),
+		AllowHash:     b.opts.AllowHash,
+		AllowEncoding: b.opts.AllowEncoding,
+		AllowTime:     b.opts.AllowTime,
+		Now:           b.opts.Now,
+	}
+	for _, decl := range lets {
+		value, err := b.evalLetValue(decl.Value, vars, evalOpts)
+		if err != nil {
+			b.diags = append(b.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("let %q: %v", strings.Join(decl.Names, ", "), err), Span: decl.Span})
+			continue
+		}
+		if decl.Destructure {
+			obj, ok := value.(map[string]any)
+			if !ok {
+				b.diags = append(b.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("let destructuring requires an object, got %T", value), Span: decl.Span})
+				continue
+			}
+			for _, name := range decl.Names {
+				if _, dup := state.lets[name]; dup {
+					b.diags = append(b.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate let binding %q", name), Span: decl.Span})
+					continue
+				}
+				state.lets[name] = obj[name]
+				vars[name] = obj[name]
+			}
+			continue
+		}
+		for _, name := range decl.Names {
+			if _, dup := state.lets[name]; dup {
+				b.diags = append(b.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate let binding %q", name), Span: decl.Span})
+				continue
+			}
+			state.lets[name] = value
+			vars[name] = value
+		}
+	}
+	if len(state.lets) == 0 {
+		state.lets = nil
+	}
+}
+
+// evalLetValue evaluates a let right-hand side at compile time. Only
+// constants, earlier lets and document/host functions are in scope; input
+// facts are not (a let is a document constant, computed once).
+func (b *decisionBuilder) evalLetValue(v Value, vars map[string]any, evalOpts *EvalOptions) (any, error) {
+	switch x := v.(type) {
+	case nil:
+		return nil, fmt.Errorf("missing value")
+	case *Expr:
+		return EvalExpr(x.Raw, evalOpts)
+	case *Literal:
+		if x.Type == "identifier" {
+			if name, ok := x.Data.(string); ok {
+				if val, ok := vars[name]; ok {
+					return val, nil
+				}
+				return nil, fmt.Errorf("unknown name %q", name)
+			}
+		}
+		return x.Data, nil
+	case *Reference:
+		if val := lookup(vars, x.Path); val != nil {
+			return val, nil
+		}
+		if _, ok := vars[x.Path]; ok {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unknown reference %q", x.Path)
+	case *List:
+		out := make([]any, len(x.Items))
+		for i, item := range x.Items {
+			val, err := b.evalLetValue(item, vars, evalOpts)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = val
+		}
+		return out, nil
+	case *Object:
+		out := map[string]any{}
+		for _, n := range x.Fields {
+			switch y := n.(type) {
+			case *Assignment:
+				val, err := b.evalLetValue(y.Value, vars, evalOpts)
+				if err != nil {
+					return nil, err
+				}
+				out[y.Name] = val
+			case *LetDecl:
+				val, err := b.evalLetValue(y.Value, vars, evalOpts)
+				if err != nil {
+					return nil, err
+				}
+				for _, name := range y.Names {
+					vars[name] = val
+				}
+			}
+		}
+		return out, nil
+	case *Call:
+		args := make([]any, len(x.Args))
+		for i, arg := range x.Args {
+			val, err := b.evalLetValue(arg, vars, evalOpts)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = val
+		}
+		return evalCall(x.Name, args, evalOpts)
+	default:
+		return v.ToInterface(false), nil
+	}
+}
+
+// CompileDecisionSource compiles a decision document from source. Unlike
+// CompileDecisionDocument it accepts the full scorecard row DSL mixed with
+// decision tables: scorecard blocks are extracted at source level (blanked
+// in place, preserving line numbers for every other diagnostic) and attached
+// to the program as DecisionProgram.Scorecards.
+func CompileDecisionSource(src []byte, opts *Options) (*DecisionProgram, error) {
+	return compileDecisionSourceNamed("", src, opts)
+}
+
+func compileDecisionSourceNamed(name string, src []byte, opts *Options) (*DecisionProgram, error) {
+	cards, blanked, err := extractScorecards(src)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := ParseFile(name, blanked)
+	if err != nil {
+		return nil, err
+	}
+	prog, err := CompileDecisionDocument(doc, opts)
+	if prog == nil {
+		return nil, err
+	}
+	if len(cards) > 0 {
+		if prog.Scorecards == nil {
+			prog.Scorecards = map[string]*Scorecard{}
+		}
+		for _, card := range cards {
+			if _, dup := prog.Scorecards[card.ID]; dup {
+				prog.Diagnostics = append(prog.Diagnostics, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate scorecard %q", card.ID)})
+				continue
+			}
+			prog.Scorecards[card.ID] = card
+		}
+		prog.ensureState().precompileConditions(prog)
+		prog.Hash = DecisionProgramHash(prog)
+		if err == nil && hasErrorDiagnostics(prog.Diagnostics) {
+			err = ErrorList(prog.Diagnostics)
+		}
+	}
+	return prog, err
+}
+
+// EvaluateScorecard evaluates a scorecard attached to a decision program by
+// ID. Document functions and lets are in scope for characteristic
+// conditions, exactly as in decision rule conditions.
+func EvaluateScorecard(program *DecisionProgram, scorecardID string, input map[string]any, opts *Options) (*ScorecardResult, error) {
+	if program == nil {
+		return nil, fmt.Errorf("nil decision program")
+	}
+	card := program.Scorecards[scorecardID]
+	if card == nil {
+		return nil, fmt.Errorf("unknown scorecard %q", scorecardID)
+	}
+	state := program.ensureState()
+	vars := decisionVars(program, input)
+	evalOpts := evalOptionsFrom(opts, vars)
+	if state.hasFunctions() {
+		evalOpts.Functions = state.functionTable(0, evalOpts.Functions)
+	}
+	return card.evaluateWithState(vars, evalOpts, state)
+}
+
+// EvaluateScorecard evaluates a scorecard on the engine's program.
+func (e *DecisionEngine) EvaluateScorecard(scorecardID string, input map[string]any) (*ScorecardResult, error) {
+	if e == nil {
+		return nil, fmt.Errorf("nil decision engine")
+	}
+	return EvaluateScorecard(e.Program, scorecardID, input, e.Options)
+}
+
+// evaluateScorecardInto runs a scorecard through the decision-result shape
+// so EvaluateDecision(program, scorecardID, ...) works uniformly.
+func evaluateScorecardInto(program *DecisionProgram, card *Scorecard, id string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, result *DecisionResult) error {
+	res, err := EvaluateScorecard(program, id, input, opts)
+	if err != nil {
+		return err
+	}
+	result.ProgramHash = program.hash()
+	result.ProgramVersion = program.Version
+	result.DecisionID = id
+	result.Effect = res.Effect
+	result.Allowed = res.Effect == "allow" || res.Effect == "approve"
+	result.PolicyID = id
+	result.Score = res.Score
+	result.Evaluated = len(card.Characteristics)
+	if len(res.ReasonCodes) > 0 {
+		result.ReasonCode = res.ReasonCodes[0]
+		result.Tags = append(result.Tags[:0], res.ReasonCodes...)
+	}
+	if result.Metadata == nil {
+		result.Metadata = map[string]any{}
+	}
+	result.Metadata["scorecard"] = res
+	if evalOpts.Explain {
+		for _, ch := range res.Characteristics {
+			status := "matched"
+			if !ch.Matched {
+				status = "skipped"
+			}
+			result.Trace = append(result.Trace, ch.Name+": "+status)
+			result.Explain = append(result.Explain, DecisionTrace{
+				RuleID: ch.Name, Source: "scorecard", Status: status,
+				ReasonCode: ch.ReasonCode, ScoreDelta: ch.Points,
+				ConditionResult: boolPtr(ch.Matched), Message: ch.Condition,
+			})
+		}
+		result.ExplainGraph = decisionExplainGraph(result)
+	}
+	result.Outcome = normalizedDecisionOutcome(result)
+	return nil
 }

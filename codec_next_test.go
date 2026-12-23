@@ -370,8 +370,8 @@ empty:
 	if !strings.Contains(m["notes"].(string), "second line") {
 		t.Fatalf("yaml block scalar = %q", m["notes"])
 	}
-	if _, err := ParseYAML([]byte("a: &anchor 1\n")); err == nil {
-		t.Fatal("expected anchor rejection")
+	if v, err := ParseYAML([]byte("a: &anchor 1\nb: *anchor\n")); err != nil || v.(map[string]any)["b"] != int64(1) {
+		t.Fatalf("anchors/aliases should resolve: %v %v", v, err)
 	}
 }
 

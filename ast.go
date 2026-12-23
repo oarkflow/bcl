@@ -2,6 +2,7 @@ package bcl
 
 import (
 	"encoding/json"
+	"sync"
 )
 
 type Position struct {
@@ -50,20 +51,22 @@ func (*Document) node()           {}
 func (d *Document) GetSpan() Span { return d.Span }
 
 type Assignment struct {
-	Name      string `json:"name"`
-	Value     Value  `json:"value"`
-	Sensitive bool   `json:"sensitive,omitempty"`
-	Span      Span   `json:"span,omitempty"`
+	Name        string   `json:"name"`
+	Value       Value    `json:"value"`
+	Sensitive   bool     `json:"sensitive,omitempty"`
+	Annotations []string `json:"annotations,omitempty"`
+	Span        Span     `json:"span,omitempty"`
 }
 
 func (*Assignment) node()           {}
 func (a *Assignment) GetSpan() Span { return a.Span }
 
 type Block struct {
-	Type string `json:"type"`
-	ID   string `json:"id,omitempty"`
-	Body []Node `json:"body"`
-	Span Span   `json:"span,omitempty"`
+	Type        string   `json:"type"`
+	ID          string   `json:"id,omitempty"`
+	Body        []Node   `json:"body"`
+	Annotations []string `json:"annotations,omitempty"`
+	Span        Span     `json:"span,omitempty"`
 }
 
 func (*Block) node()           {}
@@ -271,9 +274,9 @@ func (*List) value()          {}
 func (l *List) Kind() string  { return "list" }
 func (l *List) GetSpan() Span { return l.Span }
 func (l *List) ToInterface(redact bool) any {
-	out := make([]any, 0, len(l.Items))
-	for _, v := range l.Items {
-		out = append(out, v.ToInterface(redact))
+	out := make([]any, len(l.Items))
+	for i, v := range l.Items {
+		out[i] = v.ToInterface(redact)
 	}
 	return out
 }
@@ -329,9 +332,9 @@ func (c *Condition) ToInterface(bool) any {
 	if c.Expr != nil {
 		return map[string]any{"op": c.Op, "expr": c.Expr.Raw}
 	}
-	children := make([]any, 0, len(c.Children))
-	for _, child := range c.Children {
-		children = append(children, child.ToInterface(false))
+	children := make([]any, len(c.Children))
+	for i, child := range c.Children {
+		children[i] = child.ToInterface(false)
 	}
 	return map[string]any{"op": c.Op, "children": children}
 }
@@ -346,9 +349,9 @@ func (*Call) value()          {}
 func (c *Call) Kind() string  { return "call" }
 func (c *Call) GetSpan() Span { return c.Span }
 func (c *Call) ToInterface(redact bool) any {
-	args := make([]any, 0, len(c.Args))
-	for _, a := range c.Args {
-		args = append(args, a.ToInterface(redact))
+	args := make([]any, len(c.Args))
+	for i, a := range c.Args {
+		args[i] = a.ToInterface(redact)
 	}
 	return map[string]any{"$call": c.Name, "args": args}
 }
@@ -546,4 +549,53 @@ func normalizeBlock(b *Block, redact bool) map[string]any {
 		out["body"] = m
 	}
 	return out
+}
+
+// Boxed-string interning: converting a string to any allocates a copy of the
+// string header on the heap. Normalized output and literal data box the same
+// short strings (field names, type names, ops, identifiers) over and over, so
+// they are interned in a bounded process-wide cache. Strings are immutable,
+// so sharing the boxed value is safe. The cache is capped; once full, new
+// strings box normally. This only helps repeated compiles of similar
+// documents; a first compile of a unique document boxes as before.
+var (
+	boxedStringMu    sync.RWMutex
+	boxedStringCache     = map[string]any{}
+	boxedTrue        any = true
+	boxedFalse       any = false
+)
+
+const (
+	boxedStringMaxLen   = 128
+	boxedStringCacheCap = 16384
+)
+
+func boxedString(s string) any {
+	if len(s) > boxedStringMaxLen {
+		return s
+	}
+	boxedStringMu.RLock()
+	v, ok := boxedStringCache[s]
+	boxedStringMu.RUnlock()
+	if ok {
+		return v
+	}
+	boxedStringMu.Lock()
+	if v, ok := boxedStringCache[s]; ok {
+		boxedStringMu.Unlock()
+		return v
+	}
+	v = s
+	if len(boxedStringCache) < boxedStringCacheCap {
+		boxedStringCache[s] = v
+	}
+	boxedStringMu.Unlock()
+	return v
+}
+
+func boxedBool(b bool) any {
+	if b {
+		return boxedTrue
+	}
+	return boxedFalse
 }

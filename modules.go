@@ -323,6 +323,16 @@ func lockEntry(source, baseDir string) LockEntry {
 			e.Resolved = source[:i]
 			e.Revision = source[i+5:]
 		}
+	case isOCIReference(source):
+		// Kind stays "registry" so every existing fetch/verify path
+		// (including FetchRemoteModules) routes it; fetchRegistryArchive
+		// dispatches oci:// sources to the OCI pull implementation.
+		e.Kind = "registry"
+		e.Resolved = source
+		e.Provenance = "oci"
+		if ref, err := parseOCIReference(source); err == nil && !ref.isDigest {
+			e.Version = ref.reference
+		}
 	case strings.Contains(source, "://"):
 		e.Kind = "registry"
 		e.Resolved = source
@@ -405,6 +415,12 @@ func FetchModules(path string, lockfile string, opts *ModuleFetchOptions) error 
 		}
 		if offline {
 			return fmt.Errorf("offline mode: cannot fetch registry module %s", entry.Source)
+		}
+		if isOCIReference(firstNonEmpty(entry.Resolved, entry.Source)) {
+			if err := fetchOCIModuleContext(context.Background(), entry, cacheDir, client, allowedHosts); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := checkFetchHost(firstNonEmpty(entry.ArchiveURL, entry.Resolved), allowedHosts); err != nil {
 			return err
@@ -571,6 +587,12 @@ func fetchRegistryArchive(entry *LockEntry, cacheDir string, client *http.Client
 }
 
 func fetchRegistryArchiveContext(ctx context.Context, entry *LockEntry, cacheDir string, client *http.Client) error {
+	if isOCIReference(firstNonEmpty(entry.Resolved, entry.Source)) {
+		// No allowlist reaches this path (FetchRemoteModules checks the
+		// host before calling); FetchModules passes its allowlist through
+		// fetchOCIModuleContext directly.
+		return fetchOCIModuleContext(ctx, entry, cacheDir, client, nil)
+	}
 	archiveURL := entry.ArchiveURL
 	if archiveURL == "" {
 		archiveURL = entry.Resolved
@@ -589,17 +611,7 @@ func fetchRegistryArchiveContext(ctx context.Context, entry *LockEntry, cacheDir
 	if format == "" {
 		return fmt.Errorf("unsupported module archive format for %q", archiveURL)
 	}
-	dst := filepath.Join(cacheDir, cacheKey(entry.Source))
-	if err := os.RemoveAll(dst); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dst, 0755); err != nil {
-		return err
-	}
-	if err := extractArchive(data, format, dst); err != nil {
-		return err
-	}
-	contentChecksum, err := moduleTreeChecksum(dst)
+	dst, contentChecksum, err := installModuleArchive(entry, cacheDir, data, format)
 	if err != nil {
 		return err
 	}

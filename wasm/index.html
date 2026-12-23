@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>BCL WebAssembly demo</title>
+<h1>BCL in WebAssembly</h1>
+<p>Build first: <code>GOOS=js GOARCH=wasm go build -o bcl.wasm ./wasm</code>
+and copy <code>wasm_exec.js</code> next to this file, then serve the
+directory over HTTP.</p>
+<textarea id="source" rows="10" cols="70">server {
+  host "example.com"
+  port 8443
+  workers 16
+}</textarea>
+<br>
+<button id="compile">Compile</button>
+<pre id="out">loading…</pre>
+<script src="wasm_exec.js"></script>
+<script>
+  const go = new Go();
+  WebAssembly.instantiateStreaming(fetch("bcl.wasm"), go.importObject)
+    .then(({ instance }) => {
+      go.run(instance); // registers globalThis.bcl
+      document.getElementById("out").textContent = "bcl " + bcl.version + " ready";
+    })
+    .catch((err) => {
+      document.getElementById("out").textContent = "failed to load bcl.wasm: " + err;
+    });
+  document.getElementById("compile").addEventListener("click", () => {
+    const result = JSON.parse(bcl.compile(document.getElementById("source").value));
+    document.getElementById("out").textContent = JSON.stringify(result, null, 2);
+  });
+</script>

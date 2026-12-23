@@ -3,6 +3,7 @@ package bcl
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -870,14 +871,18 @@ func writeYAML(b *bytes.Buffer, v any, indent int) {
 	pad := strings.Repeat("  ", indent)
 	switch x := v.(type) {
 	case map[string]any:
+		if len(x) == 0 {
+			b.WriteString(pad + "{}\n")
+			return
+		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			fmt.Fprintf(b, "%s%s:", pad, k)
-			if isScalarYAML(x[k]) {
+			fmt.Fprintf(b, "%s%s:", pad, yamlMarshalKey(k))
+			if isScalarYAML(x[k]) || isEmptyYAMLCollection(x[k]) {
 				b.WriteByte(' ')
 				writeYAMLScalar(b, x[k])
 				b.WriteByte('\n')
@@ -887,9 +892,13 @@ func writeYAML(b *bytes.Buffer, v any, indent int) {
 			}
 		}
 	case []any:
+		if len(x) == 0 {
+			b.WriteString(pad + "[]\n")
+			return
+		}
 		for _, item := range x {
 			fmt.Fprintf(b, "%s-", pad)
-			if isScalarYAML(item) {
+			if isScalarYAML(item) || isEmptyYAMLCollection(item) {
 				b.WriteByte(' ')
 				writeYAMLScalar(b, item)
 				b.WriteByte('\n')
@@ -905,6 +914,22 @@ func writeYAML(b *bytes.Buffer, v any, indent int) {
 	}
 }
 
+func isEmptyYAMLCollection(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		return len(x) == 0
+	case []any:
+		return len(x) == 0
+	}
+	return false
+}
+
+func yamlMarshalKey(k string) string {
+	var b bytes.Buffer
+	writeYAMLString(&b, k)
+	return b.String()
+}
+
 func writeYAMLScalar(b *bytes.Buffer, v any) {
 	switch x := v.(type) {
 	case nil:
@@ -918,11 +943,73 @@ func writeYAMLScalar(b *bytes.Buffer, v any) {
 			b.WriteString("false")
 		}
 	case float64:
-		b.Write(appendExactFloat(nil, x, 64))
+		writeYAMLFloat(b, x, 64)
 	case float32:
-		b.Write(appendExactFloat(nil, float64(x), 32))
+		writeYAMLFloat(b, float64(x), 32)
+	case int:
+		b.WriteString(strconv.FormatInt(int64(x), 10))
+	case int8:
+		b.WriteString(strconv.FormatInt(int64(x), 10))
+	case int16:
+		b.WriteString(strconv.FormatInt(int64(x), 10))
+	case int32:
+		b.WriteString(strconv.FormatInt(int64(x), 10))
+	case int64:
+		b.WriteString(strconv.FormatInt(x, 10))
+	case uint:
+		b.WriteString(strconv.FormatUint(uint64(x), 10))
+	case uint8:
+		b.WriteString(strconv.FormatUint(uint64(x), 10))
+	case uint16:
+		b.WriteString(strconv.FormatUint(uint64(x), 10))
+	case uint32:
+		b.WriteString(strconv.FormatUint(uint64(x), 10))
+	case uint64:
+		b.WriteString(strconv.FormatUint(x, 10))
+	case time.Time:
+		b.WriteString(x.Format(time.RFC3339Nano))
+	case LocalDate:
+		b.WriteString(string(x))
+	case LocalTime:
+		// YAML has no local-time type; quote it so it stays a string
+		// rather than resolving as sexagesimal.
+		writeYAMLString(b, string(x))
+	case LocalDateTime:
+		b.WriteString(strings.Replace(string(x), "T", " ", 1))
+	case time.Duration:
+		writeYAMLString(b, x.String())
+	case []byte:
+		b.WriteString("!!binary ")
+		b.WriteString(base64.StdEncoding.EncodeToString(x))
+	case map[string]any:
+		if len(x) == 0 {
+			b.WriteString("{}")
+		} else {
+			encoded, _ := json.Marshal(x)
+			b.Write(encoded)
+		}
+	case []any:
+		if len(x) == 0 {
+			b.WriteString("[]")
+		} else {
+			encoded, _ := json.Marshal(x)
+			b.Write(encoded)
+		}
 	default:
 		fmt.Fprintf(b, "%v", x)
+	}
+}
+
+func writeYAMLFloat(b *bytes.Buffer, f float64, bits int) {
+	switch {
+	case math.IsNaN(f):
+		b.WriteString(".nan")
+	case math.IsInf(f, 1):
+		b.WriteString(".inf")
+	case math.IsInf(f, -1):
+		b.WriteString("-.inf")
+	default:
+		b.Write(appendExactFloat(nil, f, bits))
 	}
 }
 
@@ -935,19 +1022,40 @@ func writeYAMLString(b *bytes.Buffer, s string) {
 	b.WriteString(s)
 }
 
+// needsYAMLQuote reports whether s would not round-trip as a plain scalar:
+// it resolves as another type, contains indicators, or has leading/trailing
+// space or line breaks.
 func needsYAMLQuote(s string) bool {
-	switch s {
-	case "null", "true", "false", "~":
+	if s != strings.TrimSpace(s) {
 		return true
+	}
+	// Would resolve as a non-string plain scalar?
+	if _, isString := resolveYAMLPlainScalar(s).(string); !isString {
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "yes", "no", "on", "off", "y", "n":
+		return true // YAML 1.1 booleans in other parsers
 	}
 	for i, r := range s {
 		switch r {
-		case ':', '#', '\n', '\r', '\t', '"', '\'', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '@', '`':
+		case ':', '#', '\n', '\r', '\t', '"', '\'', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '@', '`', '%':
+			// ':' and '#' only matter in some positions, but quoting is
+			// always safe.
+			_ = i
 			return true
-		case ' ':
-			if i == 0 || i == len(s)-1 {
-				return true
-			}
+		}
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	if s != "" {
+		switch s[0] {
+		case '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`':
+			return true
+		}
+		if strings.HasSuffix(s, ":") {
+			return true
 		}
 	}
 	return false
