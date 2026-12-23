@@ -1,0 +1,18 @@
+bcl { edition 2 strict true }
+
+overlay "base" {
+  server { workers 2 timeout "5s" }
+  features ["search", "billing"]
+  endpoints [{ id "api" url "https://api.example.com" }]
+}
+
+overlay "production" {
+  extends "base"
+  server { workers 16 }
+  features ["audit-log"]
+  endpoints [{ id "api" timeout 2 }]
+  merge {
+    features append_unique
+    endpoints by_id
+  }
+}

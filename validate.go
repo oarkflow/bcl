@@ -13,10 +13,14 @@ import (
 func Validate(doc *Document, opts *Options) []Diagnostic {
 	var diags []Diagnostic
 	seen := map[string]Span{}
-	seenConsts := map[string]bool{}
-	seenSchemas := map[string]bool{}
-	seenSets := map[string]bool{}
-	seenPredicates := map[string]bool{}
+	seenConsts := map[string]Span{}
+	seenLets := map[string]Span{}
+	seenFns := map[string]Span{}
+	var fnDecls []*FnDecl
+	fnNames := map[string]bool{}
+	seenSchemas := map[string]Span{}
+	seenSets := map[string]Span{}
+	seenPredicates := map[string]Span{}
 	blocks := map[string]*Block{}
 	consts := map[string]bool{}
 	constUses := map[string]int{}
@@ -24,8 +28,22 @@ func Validate(doc *Document, opts *Options) []Diagnostic {
 	setUses := map[string]int{}
 	schemas := map[string]*SchemaDecl{}
 	aliases := map[string]string{}
+	var paramDecls []*ParamDecl
+	var typeDecls []*TypeDecl
 	predicates := map[string]*Block{}
 	refs := map[string][]Span{}
+	// The same declaration imported through several paths keeps its span;
+	// it is one declaration, not a duplicate.
+	seenDeclSpans := map[string]bool{}
+	declSeen := func(kind, name string, span Span) bool {
+		key := kind + "\x00" + name + "\x00" + span.File + "\x00" +
+			fmt.Sprint(span.Start.Line) + ":" + fmt.Sprint(span.Start.Column)
+		if seenDeclSpans[key] {
+			return true
+		}
+		seenDeclSpans[key] = true
+		return false
+	}
 	// insideValue is set while descending through an object literal whose value was
 	// already walked by validateValueAdvanced. The structural descent still has to
 	// happen (blocks and spreads can be declared inside an object), but re-running
@@ -37,52 +55,80 @@ func Validate(doc *Document, opts *Options) []Diagnostic {
 			switch x := n.(type) {
 			case *ConstDecl:
 				declKey := scope + "\x00" + x.Name
-				if seenConsts[declKey] {
-					diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate constant %q", x.Name), Span: x.Span})
+				if prev, dup := seenConsts[declKey]; dup && prev != x.Span && !declSeen("const", x.Name, x.Span) {
+					diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate constant %q", x.Name), Span: x.Span})
 				}
-				seenConsts[declKey] = true
+				seenConsts[declKey] = x.Span
 				consts[x.Name] = true
 				validateValueAdvanced(x.Value, &diags, refs, constUses, setUses)
 			case *SchemaDecl:
 				declKey := scope + "\x00" + x.Name
-				if seenSchemas[declKey] {
-					diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate schema %q", x.Name), Span: x.Span})
+				if prev, dup := seenSchemas[declKey]; dup && prev != x.Span && !declSeen("schema", x.Name, x.Span) {
+					diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate schema %q", x.Name), Span: x.Span})
 				}
-				seenSchemas[declKey] = true
+				seenSchemas[declKey] = x.Span
 				schemas[x.Name] = x
+			case *LetDecl:
+				for _, name := range x.Names {
+					declKey := scope + "\x00" + name
+					if prev, dup := seenLets[declKey]; dup && prev != x.Span && !declSeen("let", name, x.Span) {
+						diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate let binding %q", name), Span: x.Span})
+					}
+					seenLets[declKey] = x.Span
+				}
+				if x.Value != nil {
+					validateValueAdvanced(x.Value, &diags, refs, constUses, setUses)
+				}
+				if o, ok := x.Value.(*Object); ok {
+					childScope := declarationChildScope(scope, "let", strings.Join(x.Names, ","), "")
+					walk(o.Fields, currentType, true, childScope)
+				}
+			case *FnDecl:
+				declKey := scope + "\x00" + x.Name
+				if prev, dup := seenFns[declKey]; dup && prev != x.Span && !declSeen("fn", x.Name, x.Span) {
+					diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate function %q", x.Name), Span: x.Span})
+				}
+				seenFns[declKey] = x.Span
+				fnDecls = append(fnDecls, x)
+				fnNames[x.Name] = true
+				if _, err := CompileExpression(x.Body); err != nil {
+					diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("invalid expression in function %q: %s", x.Name, err), Span: x.Span})
+				}
 			case *ParamDecl:
+				paramDecls = append(paramDecls, x)
 				if x.Default != nil {
 					validateValueAdvanced(x.Default, &diags, refs, constUses, setUses)
 				}
 			case *TypeDecl:
 				aliases[x.Name] = x.Type
+				typeDecls = append(typeDecls, x)
 			case *Block:
 				if x.ID != "" {
 					key := x.Type + "." + x.ID
 					declKey := scope + "\x00" + key
-					if old, ok := seen[declKey]; ok && shouldCheckBlockDuplicate(x.Type) {
-						_ = old
-						diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate block %s", key), Span: x.Span})
+					if old, ok := seen[declKey]; ok && old != x.Span && shouldCheckBlockDuplicate(x.Type) && !declSeen("block", key, x.Span) {
+						diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate block %s", key), Span: x.Span})
 					}
 					if _, ok := blocks[key]; !ok {
 						blocks[key] = x
 					}
+					declSeen("block", key, x.Span)
 					seen[declKey] = x.Span
 				}
 				if x.Type == "set" && x.ID != "" {
 					declKey := scope + "\x00" + x.ID
-					if seenSets[declKey] {
-						diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate set %q", x.ID), Span: x.Span})
+					if prev, dup := seenSets[declKey]; dup && prev != x.Span {
+						diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate set %q", x.ID), Span: x.Span})
 					}
-					seenSets[declKey] = true
+					seenSets[declKey] = x.Span
 					sets[x.ID] = true
 				}
 				if x.Type == "predicate" && x.ID != "" {
 					declKey := scope + "\x00" + x.ID
-					if seenPredicates[declKey] {
-						diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("duplicate predicate %q", x.ID), Span: x.Span})
+					if prev, dup := seenPredicates[declKey]; dup && prev != x.Span {
+						diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate predicate %q", x.ID), Span: x.Span})
 					}
-					seenPredicates[declKey] = true
+					seenPredicates[declKey] = x.Span
 					predicates[x.ID] = x
 				}
 				childScope := declarationChildScope(scope, "block", x.Type, x.ID)
@@ -108,6 +154,25 @@ func Validate(doc *Document, opts *Options) []Diagnostic {
 		}
 	}
 	walk(doc.Items, "", false, "")
+	for _, fn := range fnDecls {
+		seenParams := map[string]bool{}
+		for _, param := range fn.Params {
+			if seenParams[param.Name] {
+				diags = append(diags, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate parameter %q in function %q", param.Name, fn.Name), Span: param.Span})
+			}
+			seenParams[param.Name] = true
+			if param.Type != "" {
+				checkTypeExpr(param.Type, schemas, aliases, param.Span, fmt.Sprintf("parameter %q of function %q", param.Name, fn.Name), &diags)
+			}
+		}
+		if fn.ReturnType != "" {
+			checkTypeExpr(fn.ReturnType, schemas, aliases, fn.Span, fmt.Sprintf("return type of function %q", fn.Name), &diags)
+		}
+	}
+	if opts != nil && opts.Strict || documentStrict(doc) || documentEdition(doc) >= 2 {
+		validateUnknownFunctionCalls(doc.Items, fnNames, opts, &diags)
+	}
+	validateDeclaredTypes(schemas, aliases, paramDecls, typeDecls, &diags)
 	validateSchemas(doc.Items, schemas, aliases, &diags)
 	validateReferences(blocks, refs, &diags)
 	validateCycles(blocks, refs, &diags)
@@ -279,7 +344,18 @@ func validateModuleParamContracts(nodes []Node, opts *Options, diags *[]Diagnost
 			if err != nil {
 				continue
 			}
+			moduleSchemas := map[string]*SchemaDecl{}
+			moduleAliases := map[string]string{}
+			for _, item := range doc.Items {
+				switch decl := item.(type) {
+				case *SchemaDecl:
+					moduleSchemas[decl.Name] = decl
+				case *TypeDecl:
+					moduleAliases[decl.Name] = decl.Type
+				}
+			}
 			for _, p := range collectParamDecls(doc.Items) {
+				checkTypeExpr(p.Type, moduleSchemas, moduleAliases, p.Span, fmt.Sprintf("parameter %q", p.Name), diags)
 				if p.Required {
 					if _, ok := inputs[p.Name]; !ok {
 						*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("module %q missing required input %q", b.ID, p.Name), Span: b.Span})
@@ -312,30 +388,13 @@ func blockInputValues(b *Block) map[string]Value {
 }
 
 func astValueMatchesParamType(v Value, typ string) bool {
-	switch typ {
-	case "", "any":
-		return true
-	case "string":
-		lit, ok := v.(*Literal)
-		return ok && lit.Type == "string"
-	case "int", "integer":
-		lit, ok := v.(*Literal)
-		return ok && lit.Type == "int"
-	case "float", "number":
-		lit, ok := v.(*Literal)
-		return ok && (lit.Type == "int" || lit.Type == "float")
-	case "bool", "boolean":
-		lit, ok := v.(*Literal)
-		return ok && lit.Type == "bool"
-	case "list":
-		_, ok := v.(*List)
-		return ok
-	case "map", "object":
-		_, ok := v.(*Object)
-		return ok
-	default:
+	if typ == "" || typ == "any" {
 		return true
 	}
+	if !typeExprKnown(typ, nil, nil) {
+		return true
+	}
+	return typeMatchesIn(typ, v, nil, nil, 0)
 }
 
 func validateEvaluationConflicts(nodes []Node, diags *[]Diagnostic) {
@@ -1071,6 +1130,258 @@ func patternIsCatchAll(pattern string) bool {
 	return pattern == "_" || pattern == "ANY"
 }
 
+// --- Declared-type checking -------------------------------------------------
+//
+// A type name is known when it is a builtin, a declared type alias, or a
+// declared schema. Before Phase 0 an unknown name (a typo such as "itn")
+// silently matched every value; now it is a diagnostic with a suggestion.
+
+var builtinTypeNames = map[string]bool{
+	"any": true, "expression": true, "enum": true, "string": true,
+	"identifier": true, "int": true, "integer": true, "float": true,
+	"number": true, "bool": true, "boolean": true, "duration": true,
+	"bytes": true, "date": true, "datetime": true, "time": true,
+	"regex": true, "cidr": true, "url": true, "email": true, "ip": true,
+	"uuid": true, "decimal": true, "money": true, "null": true,
+	"list": true, "array": true, "set": true, "map": true, "object": true,
+	"block": true, "tuple": true,
+	// Long-standing domain aliases resolved by resolveBuiltinAlias.
+	"Action": true, "TenantID": true, "Permission": true,
+}
+
+// splitTypeUnion splits a type expression on sep at bracket depth zero.
+func splitTypeUnion(s string, sep byte) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<', '[', '(':
+			depth++
+		case '>', ']', ')':
+			depth--
+		default:
+			if s[i] == sep && depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+func typeBaseName(typ string) string {
+	typ = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(typ), "?"))
+	if i := strings.IndexAny(typ, "<[("); i >= 0 {
+		return strings.TrimSpace(typ[:i])
+	}
+	return typ
+}
+
+func isKnownTypeName(name string, schemas map[string]*SchemaDecl, aliases map[string]string) bool {
+	// Namespaced type names (ns.Type) resolve by their final segment.
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		name = name[i+1:]
+	}
+	if builtinTypeNames[name] {
+		return true
+	}
+	if _, ok := aliases[name]; ok {
+		return true
+	}
+	_, ok := schemas[name]
+	return ok
+}
+
+// typeExprKnown reports whether every name in a type expression resolves.
+func typeExprKnown(typ string, schemas map[string]*SchemaDecl, aliases map[string]string) bool {
+	typ = strings.TrimSpace(typ)
+	if typ == "" {
+		return true
+	}
+	for _, part := range splitTypeUnion(typ, '|') {
+		if !typePartKnown(part, schemas, aliases, map[string]bool{}) {
+			return false
+		}
+	}
+	return true
+}
+
+func typePartKnown(typ string, schemas map[string]*SchemaDecl, aliases map[string]string, seen map[string]bool) bool {
+	typ = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(typ), "?"))
+	if typ == "" {
+		return false
+	}
+	base := typeBaseName(typ)
+	if !isKnownTypeName(base, schemas, aliases) {
+		return false
+	}
+	if inner := genericInner(typ); inner != "" {
+		for _, part := range splitTypeList(inner) {
+			for _, alt := range splitTypeUnion(part, '|') {
+				if !typePartKnown(alt, schemas, aliases, seen) {
+					return false
+				}
+			}
+		}
+	}
+	if target, ok := aliases[base]; ok && !seen[base] {
+		seen[base] = true
+		return typeExprKnown(target, schemas, aliases)
+	}
+	return true
+}
+
+func didYouMeanType(name string, schemas map[string]*SchemaDecl, aliases map[string]string) string {
+	best, bestDist := "", 3 // only suggest within edit distance 2
+	consider := func(candidate string) {
+		d := editDistance(strings.ToLower(name), strings.ToLower(candidate))
+		if d < bestDist || d == bestDist && candidate < best {
+			best, bestDist = candidate, d
+		}
+	}
+	for candidate := range builtinTypeNames {
+		consider(candidate)
+	}
+	for candidate := range aliases {
+		consider(candidate)
+	}
+	for candidate := range schemas {
+		consider(candidate)
+	}
+	if bestDist <= 2 {
+		return best
+	}
+	return ""
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			cur[j] = min3(cur[j-1]+1, prev[j]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(rb)]
+}
+
+func min3(a, b, c int) int {
+	if a < b {
+		if a < c {
+			return a
+		}
+		return c
+	}
+	if b < c {
+		return b
+	}
+	return c
+}
+
+// checkTypeExpr emits an unknown-type diagnostic for every unresolved name in
+// a type expression (union members and generic arguments included).
+func checkTypeExpr(typ string, schemas map[string]*SchemaDecl, aliases map[string]string, span Span, context string, diags *[]Diagnostic) {
+	typ = strings.TrimSpace(typ)
+	if typ == "" {
+		return
+	}
+	for _, part := range splitTypeUnion(typ, '|') {
+		part = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(part), "?"))
+		if part == "" {
+			continue
+		}
+		base := typeBaseName(part)
+		if !isKnownTypeName(base, schemas, aliases) {
+			msg := fmt.Sprintf("unknown type %q in %s", base, context)
+			if suggestion := didYouMeanType(base, schemas, aliases); suggestion != "" {
+				msg += fmt.Sprintf(" (did you mean %q?)", suggestion)
+			}
+			*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeUnknownType, Message: msg, Span: span})
+			continue
+		}
+		if inner := genericInner(part); inner != "" {
+			for _, arg := range splitTypeList(inner) {
+				checkTypeExpr(arg, schemas, aliases, span, context, diags)
+			}
+		}
+	}
+}
+
+// validateDeclaredTypes checks every declared type in the document: schema
+// field types and composition references, parameter types and type aliases.
+func validateDeclaredTypes(schemas map[string]*SchemaDecl, aliases map[string]string, params []*ParamDecl, typeDecls []*TypeDecl, diags *[]Diagnostic) {
+	// Sorted iteration keeps diagnostics deterministic before final sorting
+	// and makes duplicate reports stable.
+	names := make([]string, 0, len(schemas))
+	for name := range schemas {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		validateSchemaFieldTypes(schemas[name].Fields, schemas, aliases, diags)
+	}
+	for _, p := range params {
+		checkTypeExpr(p.Type, schemas, aliases, p.Span, fmt.Sprintf("parameter %q", p.Name), diags)
+	}
+	for _, td := range typeDecls {
+		// An alias may reference itself only through a schema; a direct
+		// self-reference is a cycle, reported by checkTypeExpr consumers.
+		withoutSelf := map[string]string{}
+		for k, v := range aliases {
+			if k != td.Name {
+				withoutSelf[k] = v
+			}
+		}
+		if typeBaseName(td.Type) == td.Name {
+			*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeCyclicReference, Message: fmt.Sprintf("cyclic type alias %q", td.Name), Span: td.Span})
+			continue
+		}
+		checkTypeExpr(td.Type, schemas, withoutSelf, td.Span, fmt.Sprintf("type %q", td.Name), diags)
+	}
+}
+
+func validateSchemaFieldTypes(fields []SchemaField, schemas map[string]*SchemaDecl, aliases map[string]string, diags *[]Diagnostic) {
+	for _, f := range fields {
+		context := fmt.Sprintf("schema field %q", f.Name)
+		checkTypeExpr(f.Type, schemas, aliases, f.Span, context, diags)
+		if f.Ref != "" {
+			checkTypeExpr(f.Ref, schemas, aliases, f.Span, context+" ref", diags)
+		}
+		if f.Items != "" {
+			checkTypeExpr(f.Items, schemas, aliases, f.Span, context+" items", diags)
+		}
+		for _, t := range f.PrefixItems {
+			checkTypeExpr(t, schemas, aliases, f.Span, context+" prefix_items", diags)
+		}
+		if f.Contains != "" {
+			checkTypeExpr(f.Contains, schemas, aliases, f.Span, context+" contains", diags)
+		}
+		for _, group := range [][]string{f.AllOf, f.AnyOf, f.OneOf} {
+			for _, t := range group {
+				checkTypeExpr(t, schemas, aliases, f.Span, context+" composition", diags)
+			}
+		}
+		for _, t := range []string{f.Not, f.If, f.Then, f.Else} {
+			if t != "" {
+				checkTypeExpr(t, schemas, aliases, f.Span, context+" conditional", diags)
+			}
+		}
+		validateSchemaFieldTypes(f.Fields, schemas, aliases, diags)
+	}
+}
+
 func validateSchemas(nodes []Node, schemas map[string]*SchemaDecl, aliases map[string]string, diags *[]Diagnostic) {
 	for _, n := range nodes {
 		b, ok := n.(*Block)
@@ -1078,13 +1389,13 @@ func validateSchemas(nodes []Node, schemas map[string]*SchemaDecl, aliases map[s
 			continue
 		}
 		if schema := schemas[b.Type]; schema != nil {
-			validateBlockAgainstSchema(b, schema, aliases, diags)
+			validateBlockAgainstSchema(b, schema, schemas, aliases, diags)
 		}
 		validateSchemas(b.Body, schemas, aliases, diags)
 	}
 }
 
-func validateBlockAgainstSchema(b *Block, schema *SchemaDecl, aliases map[string]string, diags *[]Diagnostic) {
+func validateBlockAgainstSchema(b *Block, schema *SchemaDecl, schemas map[string]*SchemaDecl, aliases map[string]string, diags *[]Diagnostic) {
 	fields := map[string]Value{}
 	blockFields := map[string][]*Block{}
 	for _, n := range b.Body {
@@ -1109,8 +1420,8 @@ func validateBlockAgainstSchema(b *Block, schema *SchemaDecl, aliases map[string
 			}
 			continue
 		}
-		if !typeMatches(resolveAlias(f.Type, aliases), v) {
-			*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("field %q should be %s, got %s", f.Name, f.Type, v.Kind()), Span: v.GetSpan()})
+		if typeExprKnown(f.Type, schemas, aliases) && !typeMatchesIn(f.Type, v, schemas, aliases, 0) {
+			*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeTypeMismatch, Message: fmt.Sprintf("field %q should be %s, got %s", f.Name, f.Type, v.Kind()), Span: v.GetSpan()})
 		}
 		if len(f.Enum) > 0 {
 			var found bool
@@ -1127,11 +1438,24 @@ func validateBlockAgainstSchema(b *Block, schema *SchemaDecl, aliases map[string
 		validateSchemaConstraints(f, v, diags)
 		if len(f.Fields) > 0 {
 			if obj, ok := v.(*Object); ok {
-				validateObjectAgainstFields(obj, f.Fields, aliases, diags)
+				validateObjectAgainstFields(obj, f.Fields, schemas, aliases, diags)
 			}
 		}
 	}
-	for _, d := range ValidateSchemaValue(schema.Name, schemaDeclValidationMap(schema), blockValidationMap(b)) {
+	validationMap := schemaDeclValidationMap(schema)
+	registry := make(map[string]any, len(schemas))
+	for name, decl := range schemas {
+		registry[name] = schemaDeclValidationMap(decl)
+	}
+	validationMap["schemas"] = registry
+	if len(aliases) > 0 {
+		types := make(map[string]any, len(aliases))
+		for name, decl := range aliases {
+			types[name] = decl
+		}
+		validationMap["types"] = types
+	}
+	for _, d := range ValidateSchemaValue(schema.Name, validationMap, blockValidationMap(b)) {
 		*diags = append(*diags, d)
 	}
 }
@@ -1326,7 +1650,7 @@ func schemaWrapperCall(name string) bool {
 	}
 }
 
-func validateObjectAgainstFields(obj *Object, schemaFields []SchemaField, aliases map[string]string, diags *[]Diagnostic) {
+func validateObjectAgainstFields(obj *Object, schemaFields []SchemaField, schemas map[string]*SchemaDecl, aliases map[string]string, diags *[]Diagnostic) {
 	fields := map[string]Value{}
 	for _, n := range obj.Fields {
 		if a, ok := n.(*Assignment); ok {
@@ -1341,13 +1665,13 @@ func validateObjectAgainstFields(obj *Object, schemaFields []SchemaField, aliase
 			}
 			continue
 		}
-		if !typeMatches(resolveAlias(f.Type, aliases), v) {
-			*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("field %q should be %s, got %s", f.Name, f.Type, v.Kind()), Span: v.GetSpan()})
+		if typeExprKnown(f.Type, schemas, aliases) && !typeMatchesIn(f.Type, v, schemas, aliases, 0) {
+			*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeTypeMismatch, Message: fmt.Sprintf("field %q should be %s, got %s", f.Name, f.Type, v.Kind()), Span: v.GetSpan()})
 		}
 		validateSchemaConstraints(f, v, diags)
 		if len(f.Fields) > 0 {
 			if child, ok := v.(*Object); ok {
-				validateObjectAgainstFields(child, f.Fields, aliases, diags)
+				validateObjectAgainstFields(child, f.Fields, schemas, aliases, diags)
 			}
 		}
 	}
@@ -1388,19 +1712,98 @@ func valueInterface(v Value) any {
 }
 
 func typeMatches(want string, v Value) bool {
-	want = resolveBuiltinAlias(want)
-	if strings.HasPrefix(want, "list") {
-		return v.Kind() == "list" || isSetExpandedCollection(v)
+	return typeMatchesIn(want, v, nil, nil, 0)
+}
+
+// typeMatchesIn checks a value against a type expression: unions, optionals,
+// generic list/set/map/tuple element types, aliases and named schemas.
+// Unknown type names do not match (validateDeclaredTypes reports them).
+func typeMatchesIn(want string, v Value, schemas map[string]*SchemaDecl, aliases map[string]string, depth int) bool {
+	if depth > 100 {
+		return false
 	}
-	if strings.HasPrefix(want, "map") {
-		return v.Kind() == "object"
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return true
 	}
-	if strings.HasPrefix(want, "tuple") {
+	// References, expressions and calls are resolved later; their type is
+	// not known statically here.
+	switch v.(type) {
+	case *Reference, *Expr, *Call:
+		// A wrapper call such as duration("5s") does carry its type.
+		if c, ok := v.(*Call); ok && resolveBuiltinAlias(typeBaseName(want)) == c.Name {
+			return true
+		}
+		if _, isRef := v.(*Reference); isRef {
+			return true
+		}
+		if _, isExpr := v.(*Expr); isExpr {
+			return true
+		}
+		return true
+	}
+	for _, alt := range splitTypeUnion(want, '|') {
+		if typePartMatches(alt, v, schemas, aliases, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+func typePartMatches(want string, v Value, schemas map[string]*SchemaDecl, aliases map[string]string, depth int) bool {
+	want = strings.TrimSpace(want)
+	if strings.HasSuffix(want, "?") {
+		if v.Kind() == "null" {
+			return true
+		}
+		want = strings.TrimSpace(strings.TrimSuffix(want, "?"))
+	}
+	base := resolveBuiltinAlias(typeBaseName(want))
+	inner := genericInner(want)
+	switch base {
+	case "list", "array", "set":
+		l, ok := v.(*List)
+		if !ok {
+			return isSetExpandedCollection(v)
+		}
+		if inner == "" {
+			return true
+		}
+		elem := splitTypeList(inner)[0]
+		for _, item := range l.Items {
+			if !typeMatchesIn(elem, item, schemas, aliases, depth+1) {
+				return false
+			}
+		}
+		return true
+	case "map":
+		obj, ok := v.(*Object)
+		if !ok {
+			return false
+		}
+		if inner == "" {
+			return true
+		}
+		parts := splitTypeList(inner)
+		if len(parts) != 2 {
+			return false
+		}
+		for _, n := range obj.Fields {
+			if a, ok := n.(*Assignment); ok {
+				if !typeMatchesIn(parts[0], &Literal{Type: "string", Data: a.Name}, schemas, aliases, depth+1) {
+					return false
+				}
+				if !typeMatchesIn(parts[1], a.Value, schemas, aliases, depth+1) {
+					return false
+				}
+			}
+		}
+		return true
+	case "tuple":
 		l, ok := v.(*List)
 		if !ok {
 			return false
 		}
-		inner := genericInner(want)
 		if inner == "" {
 			return true
 		}
@@ -1409,26 +1812,48 @@ func typeMatches(want string, v Value) bool {
 			return false
 		}
 		for i, part := range parts {
-			if !typeMatches(strings.TrimSpace(part), l.Items[i]) {
+			if !typeMatchesIn(part, l.Items[i], schemas, aliases, depth+1) {
 				return false
 			}
 		}
 		return true
 	}
-	switch want {
+	if target, ok := aliases[base]; ok {
+		return typeMatchesIn(target, v, schemas, aliases, depth+1)
+	}
+	if schema, ok := schemas[base]; ok {
+		obj, isObj := v.(*Object)
+		if !isObj {
+			return false
+		}
+		var diags []Diagnostic
+		validateObjectAgainstFields(obj, schema.Fields, schemas, aliases, &diags)
+		return len(diags) == 0
+	}
+	switch base {
 	case "any", "expression", "enum":
 		return true
-	case "string":
+	case "string", "identifier":
 		return v.Kind() == "string" || v.Kind() == "identifier" || v.Kind() == "reference"
-	case "int", "float", "bool", "duration", "bytes", "date", "datetime", "regex", "cidr", "url", "email", "ip", "time", "null":
-		if c, ok := v.(*Call); ok && c.Name == want {
+	case "int", "integer":
+		return v.Kind() == "int"
+	case "float", "number", "decimal", "money":
+		return v.Kind() == "int" || v.Kind() == "float"
+	case "bool", "boolean":
+		return v.Kind() == "bool"
+	case "duration", "bytes", "date", "datetime", "time", "regex", "cidr", "url", "email", "ip", "uuid", "null":
+		if c, ok := v.(*Call); ok && c.Name == base {
 			return true
 		}
-		return v.Kind() == want
-	case "map", "object", "block":
+		if base == "url" || base == "email" || base == "uuid" || base == "ip" || base == "regex" || base == "cidr" {
+			// These are string-shaped values in BCL documents.
+			return v.Kind() == "string" || v.Kind() == base
+		}
+		return v.Kind() == base
+	case "object", "block":
 		return v.Kind() == "object"
 	default:
-		return true
+		return false
 	}
 }
 
@@ -1458,11 +1883,14 @@ func isSetExpandedCollection(v Value) bool {
 }
 
 func resolveAlias(s string, aliases map[string]string) string {
-	if aliases == nil {
-		return s
-	}
-	if v, ok := aliases[s]; ok {
-		return v
+	seen := map[string]bool{}
+	for aliases != nil && !seen[s] {
+		seen[s] = true
+		v, ok := aliases[s]
+		if !ok {
+			return s
+		}
+		s = v
 	}
 	return s
 }
@@ -1709,6 +2137,140 @@ func exprIdentifierNames(raw string) []string {
 	return names
 }
 
+// documentEdition returns the edition declared by `bcl { edition N }`, or 0.
+func documentEdition(doc *Document) int {
+	if doc == nil {
+		return 0
+	}
+	for _, n := range doc.Items {
+		b, ok := n.(*Block)
+		if !ok || b.Type != "bcl" {
+			continue
+		}
+		for _, item := range b.Body {
+			a, ok := item.(*Assignment)
+			if !ok || a.Name != "edition" {
+				continue
+			}
+			if lit, ok := a.Value.(*Literal); ok {
+				switch v := lit.Data.(type) {
+				case int64:
+					return int(v)
+				case int:
+					return v
+				case float64:
+					return int(v)
+				case string:
+					var edition int
+					if _, err := fmt.Sscanf(v, "%d", &edition); err == nil {
+						return edition
+					}
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// validateUnknownFunctionCalls diagnoses calls to functions that are neither
+// builtins, document constructs, user fn declarations, nor host-registered
+// EvalFunctions. It runs in strict mode and edition 2 documents, where a
+// typo'd function name must not silently become a $call marker.
+func validateUnknownFunctionCalls(nodes []Node, fnNames map[string]bool, opts *Options, diags *[]Diagnostic) {
+	known := func(name string) bool {
+		if fnNames[name] || isKnownDocumentCall(name) {
+			return true
+		}
+		return opts != nil && opts.EvalFunctions[name] != nil
+	}
+	var walkValue func(v Value)
+	var walkNodes func(nodes []Node)
+	checkExpr := func(raw string, span Span) {
+		toks, err := exprTokens(raw)
+		if err != nil {
+			return
+		}
+		for i, t := range toks {
+			if t.kind != tokIdent || i+1 >= len(toks) {
+				continue
+			}
+			if i > 0 && toks[i-1].kind == tokDot {
+				continue // dotted segment, checked at the head
+			}
+			name := t.text
+			j := i + 1
+			for j+1 < len(toks) && toks[j].kind == tokDot && toks[j+1].kind == tokIdent {
+				name += "." + toks[j+1].text
+				j += 2
+			}
+			if j >= len(toks) || toks[j].kind != tokLParen {
+				continue
+			}
+			switch name {
+			case "match", "case", "for", "if", "let":
+				continue
+			}
+			if isExprOperator(name) {
+				continue // word operator with a tuple operand: x IN (1, 2)
+			}
+			if !known(name) {
+				*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("unknown function %q", name), Span: span})
+			}
+		}
+	}
+	walkValue = func(v Value) {
+		switch x := v.(type) {
+		case *Expr:
+			if !isCommandStatement(leadingIdentifier(x.Raw)) {
+				checkExpr(x.Raw, x.Span)
+			}
+		case *Call:
+			if !known(x.Name) {
+				*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("unknown function %q", x.Name), Span: x.Span})
+			}
+			for _, arg := range x.Args {
+				walkValue(arg)
+			}
+		case *List:
+			for _, item := range x.Items {
+				walkValue(item)
+			}
+		case *Object:
+			walkNodes(x.Fields)
+		case *Condition:
+			if x.Expr != nil {
+				checkExpr(x.Expr.Raw, x.Expr.Span)
+			}
+			for _, child := range x.Children {
+				walkValue(child)
+			}
+		}
+	}
+	walkNodes = func(nodes []Node) {
+		for _, n := range nodes {
+			switch x := n.(type) {
+			case *Assignment:
+				walkValue(x.Value)
+			case *Block:
+				walkNodes(x.Body)
+			case *Spread:
+				walkNodes(x.Body)
+			case *LetDecl:
+				walkValue(x.Value)
+			case *FnDecl:
+				checkExpr(x.Body, x.Span)
+			case *ConstDecl:
+				walkValue(x.Value)
+			case *ParamDecl:
+				if x.Default != nil {
+					walkValue(x.Default)
+				}
+			}
+		}
+	}
+	walkNodes(nodes)
+}
+
 func documentStrict(doc *Document) bool {
 	for _, n := range doc.Items {
 		b, ok := n.(*Block)
@@ -1782,13 +2344,23 @@ func validateUnknownSchemaFields(nodes []Node, schemas map[string]*SchemaDecl, d
 			}
 			for _, item := range b.Body {
 				a, ok := item.(*Assignment)
-				if ok && !allowed[a.Name] {
-					*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("unknown field %q for schema %s", a.Name, schema.Name), Span: a.Span})
+				if ok && !allowed[a.Name] && !isStructuralFieldName(a.Name) {
+					*diags = append(*diags, Diagnostic{Severity: "error", Code: CodeUnknownField, Message: fmt.Sprintf("unknown field %q for schema %s", a.Name, schema.Name), Span: a.Span})
 				}
 			}
 		}
 		validateUnknownSchemaFields(b.Body, schemas, diags)
 	}
+}
+
+// isStructuralFieldName names condition/structure assignments that may appear
+// in a block without being schema fields.
+func isStructuralFieldName(name string) bool {
+	switch name {
+	case "when", "then", "all", "any", "not", "none", "else", "meta", "metadata":
+		return true
+	}
+	return false
 }
 
 func dottedSchemaTopLevel(name string) (string, bool) {
@@ -1900,7 +2472,7 @@ func validateIntegrationsIn(parent *Block, nodes []Node, diags *[]Diagnostic) {
 				*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("file %q requires path and mode", b.ID), Span: b.Span})
 			}
 		case "command":
-			if blockString(b, "exec") == "" {
+			if blockString(b, "exec") == "" && !blockHasList(b, "exec") {
 				*diags = append(*diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("command %q requires structured exec", b.ID), Span: b.Span})
 			}
 		}
@@ -1912,7 +2484,7 @@ func isActionCatalogEntry(b *Block) bool {
 	if b == nil || b.Type != "action" {
 		return false
 	}
-	for _, key := range []string{"sink", "sinks", "severity", "approval", "retries", "payload_schema"} {
+	for _, key := range []string{"sink", "sinks", "severity", "approval", "retries", "payload_schema", "description", "title", "name"} {
 		if blockString(b, key) != "" {
 			return true
 		}
@@ -2176,4 +2748,16 @@ func Explain(doc *Document, opts *Options) (*Normalized, []Diagnostic) {
 	diags := Lint(doc, opts)
 	n.Diagnostics = append(n.Diagnostics, diags...)
 	return n, diags
+}
+
+// blockHasList reports whether the block has a non-empty list assignment.
+func blockHasList(b *Block, name string) bool {
+	for _, n := range b.Body {
+		if a, ok := n.(*Assignment); ok && a.Name == name {
+			if list, ok := a.Value.(*List); ok && len(list.Items) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -1,0 +1,75 @@
+bcl {
+  version "1.0"
+  strict true
+}
+
+module "loan-testing" {
+  version "1"
+
+  decision_schema "loan" {
+    effects [allow, deny, require_review]
+    default require_review
+    strategy first_match
+  }
+
+  decision_table "loan" {
+    default require_review
+    hit_policy first
+
+    row "deny-blacklisted" {
+      priority 30
+      when { customer.blacklisted == true }
+      then { decision deny }
+      reason_code "BLACKLISTED"
+    }
+
+    row "allow-verified" {
+      priority 20
+      when {
+        customer.verified == true
+        request.amount <= 75000
+      }
+      then { decision allow }
+      reason_code "VERIFIED"
+    }
+  }
+
+  test_matrix "loan outcomes" {
+    decision "loan"
+
+    case "verified small loan is allowed" {
+      input {
+        customer.blacklisted false
+        customer.verified true
+        request.amount 60000
+      }
+      expect {
+        effect allow
+        reason_code "VERIFIED"
+      }
+    }
+
+    case "blacklisted customer is denied" {
+      input {
+        customer.blacklisted true
+        customer.verified true
+        request.amount 1000
+      }
+      expect {
+        effect deny
+        reason_code "BLACKLISTED"
+      }
+    }
+
+    case "large unverified loan needs review" {
+      input {
+        customer.blacklisted false
+        customer.verified false
+        request.amount 500000
+      }
+      expect {
+        effect require_review
+      }
+    }
+  }
+}

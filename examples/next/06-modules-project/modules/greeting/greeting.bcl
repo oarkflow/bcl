@@ -1,0 +1,14 @@
+param tenant string {
+  required true
+  description "Tenant that owns this greeting service"
+}
+
+param region string {
+  default "NP"
+  description "Region the service runs in"
+}
+
+service "greeting" {
+  name "greeting"
+  region "NP"
+}

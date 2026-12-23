@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/oarkflow/bcl"
 )
@@ -17,12 +18,16 @@ func Run() {
 		log.Fatal("cannot locate feature example")
 	}
 	path := filepath.Join(filepath.Dir(caller), "main.bcl")
+	profile := ""
+	if data, err := os.ReadFile(path); err == nil && (strings.Contains(string(data), `profile "prod"`) || strings.Contains(string(data), "profile prod")) {
+		profile = "prod"
+	}
 	n, err := bcl.CompileFile(path, &bcl.Options{
 		AllowEnv:       true,
 		AllowTime:      true,
 		ResolveImports: true,
 		ResolveModules: true,
-		Profile:        "prod",
+		Profile:        profile,
 		Env:            env,
 		Context:        contextValues(),
 		Session:        sessionValues(),

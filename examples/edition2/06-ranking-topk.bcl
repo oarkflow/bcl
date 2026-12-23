@@ -1,0 +1,89 @@
+bcl {
+  version "1.0"
+  strict true
+}
+
+module "support-priority" {
+  version "1"
+
+  decision_schema "ticket-routing" {
+    effects [allow, deny, escalate]
+    default allow
+    strategy first_match
+  }
+
+  dataset "support-queues" {
+    record "database" {
+      name "Database Queue"
+      provider.open true
+      provider.primary_skill "database"
+      provider.priority 10
+      provider.load 0.2
+    }
+
+    record "general" {
+      name "General Queue"
+      provider.open true
+      provider.generalist true
+      provider.priority 5
+      provider.load 0.4
+    }
+  }
+
+  policy "ticket-routing" {
+    default allow
+
+    escalate "escalate-critical-enterprise" when {
+      ticket.severity == "critical"
+      customer.plan == "enterprise"
+    } reason "critical enterprise ticket"
+  }
+
+  ranking "ticket-routing" {
+    dataset "support-queues"
+    selection top_2
+    tie_break ["provider.load asc"]
+    explain_per_metric true
+    priority_path "provider.priority"
+    cost_path "provider.load"
+
+    rule "queue-open" {
+      when { provider.open == true }
+    }
+
+    rule "queue-has-skill" {
+      when {
+        any {
+          ticket.topic == provider.primary_skill
+          provider.generalist == true
+        }
+      }
+    }
+
+    score "queue-priority" {
+      metric "provider.priority"
+      weight 0.7
+      normalize 1 10
+    }
+
+    score "queue-load" {
+      metric "provider.load"
+      weight -0.3
+      normalize 0 1
+    }
+  }
+
+  test "critical enterprise ticket escalates to database queue" {
+    decision "ticket-routing"
+    input {
+      ticket.severity "critical"
+      ticket.topic "database"
+      customer.plan "enterprise"
+    }
+    expect {
+      effect "escalate"
+      allowed false
+      rank.id "database"
+    }
+  }
+}

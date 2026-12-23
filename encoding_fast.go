@@ -32,6 +32,13 @@ type simpleMarshalLayout struct {
 var simpleMarshalLayouts sync.Map // map[reflect.Type]simpleMarshalLayout
 
 func marshalSimpleStruct(value any) ([]byte, bool) {
+	return appendSimpleStruct(nil, value)
+}
+
+func appendSimpleStruct(dst []byte, value any) ([]byte, bool) {
+	if _, ok := value.(Marshaler); ok {
+		return nil, false
+	}
 	if _, ok := value.(encoding.TextMarshaler); ok {
 		return nil, false
 	}
@@ -49,11 +56,16 @@ func marshalSimpleStruct(value any) ([]byte, bool) {
 	if !layout.ok {
 		return nil, false
 	}
-	out := make([]byte, 0, len(layout.fields)*16+16)
+	out := dst
 	for _, field := range layout.fields {
 		fv := rv.Field(field.index)
 		if field.omitEmpty && fv.IsZero() {
 			continue
+		}
+		if cap(out)-len(out) < 32 {
+			grown := make([]byte, len(out), len(out)+len(layout.fields)*16+16)
+			copy(grown, out)
+			out = grown
 		}
 		out = append(out, field.name...)
 		out = append(out, ' ')
@@ -74,15 +86,12 @@ func marshalSimpleStruct(value any) ([]byte, bool) {
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			out = strconv.AppendUint(out, fv.Uint(), 10)
 		case reflect.Float32, reflect.Float64:
-			out = strconv.AppendFloat(out, fv.Float(), 'g', 6, 64)
+			out = appendExactFloat(out, fv.Float(), fv.Type().Bits())
 		}
 		if field.sensitive {
 			out = append(out, ')')
 		}
 		out = append(out, '\n')
-	}
-	if len(out) == 0 {
-		return nil, true
 	}
 	return out, true
 }

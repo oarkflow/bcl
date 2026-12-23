@@ -27,12 +27,58 @@ type EvalOptions struct {
 	// error instead of the legacy behavior of returning the sole argument
 	// unchanged (for arity 1) or a {"$call": name, "args": args} map.
 	StrictFunctions bool
-	Variables       map[string]any
-	Functions       map[string]EvalFunction
-	Now             func() time.Time
+	// AllowRandom gates uuid()/unique_id() and friends. When nil, randomness
+	// is allowed for backward compatibility unless StrictFunctions is set, in
+	// which case it is denied. Set it explicitly (true or false) to make the
+	// capability decision independent of StrictFunctions.
+	AllowRandom *bool
+	// MaxSteps bounds expression evaluation work (interpreter steps, VM
+	// instructions, lambda/comprehension iterations). Zero uses the default.
+	MaxSteps int
+	// MaxDepth bounds expression/pattern nesting depth. Zero uses the default.
+	MaxDepth  int
+	Variables map[string]any
+	Functions map[string]EvalFunction
+	Now       func() time.Time
 }
 
 type EvalFunction func(args []any, opts *EvalOptions) (any, error)
+
+// Resource limits for expression parsing/evaluation. These exist so a
+// hostile or accidental expression cannot exhaust the goroutine stack or
+// allocate unbounded output; exceeding one is an error, never a crash.
+const (
+	defaultMaxExprDepth  = 256
+	defaultMaxExprSteps  = 1_000_000
+	maxPatternDepth      = 128
+	maxExprStringBytes   = 1 << 20
+	maxExprListItems     = 100_000
+	exprProgramCacheCap  = 4096
+	exprTokenCacheCap    = 4096
+	regexCacheCap        = 1024
+	matchProgramCacheCap = 1024
+)
+
+func (o *EvalOptions) maxDepth() int {
+	if o != nil && o.MaxDepth > 0 {
+		return o.MaxDepth
+	}
+	return defaultMaxExprDepth
+}
+
+func (o *EvalOptions) maxSteps() int {
+	if o != nil && o.MaxSteps > 0 {
+		return o.MaxSteps
+	}
+	return defaultMaxExprSteps
+}
+
+func randomAllowed(opts *EvalOptions) bool {
+	if opts != nil && opts.AllowRandom != nil {
+		return *opts.AllowRandom
+	}
+	return opts == nil || !opts.StrictFunctions
+}
 
 func Eval(raw string, vars map[string]any) (any, error) {
 	return evalExpr(raw, vars, nil)
@@ -77,20 +123,85 @@ func optionsNow(opts *Options) time.Time {
 	return time.Now().UTC()
 }
 
-var exprTokenCache sync.Map
-var regexCache sync.Map
-var matchProgramCache sync.Map
+// boundedCache is a tiny mutex-guarded cache with a hard entry cap. When the
+// cap is reached the whole map is cleared (simple eviction): expression
+// caches are a pure optimization, so losing them is always safe, while
+// unbounded growth keyed by attacker-influenced source text is not.
+type boundedCache[V any] struct {
+	mu  sync.Mutex
+	m   map[string]V
+	cap int
+}
+
+func newBoundedCache[V any](cap int) *boundedCache[V] {
+	return &boundedCache[V]{m: make(map[string]V), cap: cap}
+}
+
+func (c *boundedCache[V]) get(key string) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[key]
+	return v, ok
+}
+
+func (c *boundedCache[V]) put(key string, v V) V {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.m[key]; ok {
+		return existing
+	}
+	if len(c.m) >= c.cap {
+		clear(c.m)
+	}
+	c.m[key] = v
+	return v
+}
+
+func (c *boundedCache[V]) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.m)
+}
+
+var exprTokenCache = newBoundedCache[[]token](exprTokenCacheCap)
+var regexCache = newBoundedCache[*regexp.Regexp](regexCacheCap)
+var matchProgramCache = newBoundedCache[*matchProgram](matchProgramCacheCap)
 var patternBindPool = sync.Pool{New: func() any { return map[string]any{} }}
+var exprProgramCache = newBoundedCache[*ExpressionProgram](exprProgramCacheCap)
 
-var exprProgramCache = struct {
-	sync.RWMutex
-	m map[string]*ExpressionProgram
-}{m: make(map[string]*ExpressionProgram)}
-
+// ExpressionProgram is a compiled expression. When Instr is non-empty, Eval
+// executes the bytecode VM; otherwise Eval falls back to the tree-walking
+// interpreter over Raw (match programs, lambdas, comprehensions, and any
+// construct outside the VM subset). A program built by hand as
+// &ExpressionProgram{Raw: "..."} therefore still evaluates correctly.
 type ExpressionProgram struct {
 	Raw   string
 	Instr []exprInstr
-	fast  exprFast
+	// maxStack is the VM stack depth the bytecode needs; depth is the
+	// expression nesting depth recorded at compile time so Eval can enforce
+	// EvalOptions.MaxDepth without re-parsing.
+	maxStack int
+	depth    int
+	// scalar marks programs the allocation-light scalar VM loop can run:
+	// no calls, lists, ranges or indexing, and stack depth within 8.
+	scalar bool
+	// fallback records why the VM was not used, for tests and diagnostics.
+	fallback string
+}
+
+// InstructionCount reports how many bytecode instructions the program holds.
+// Zero means evaluation uses the interpreter fallback.
+func (p *ExpressionProgram) InstructionCount() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.Instr)
+}
+
+// UsesVM reports whether Eval will execute bytecode rather than re-parsing
+// the raw expression text.
+func (p *ExpressionProgram) UsesVM() bool {
+	return p != nil && len(p.Instr) > 0
 }
 
 type Symbol string
@@ -113,34 +224,6 @@ type AnyPattern struct {
 	Pattern string
 }
 
-type exprFastKind byte
-
-const (
-	exprFastNone exprFastKind = iota
-	exprFastUnary
-	exprFastBinary
-)
-
-type exprOperandKind byte
-
-const (
-	exprOperandConst exprOperandKind = iota
-	exprOperandRef
-)
-
-type exprOperand struct {
-	kind  exprOperandKind
-	value any
-	parts []string
-}
-
-type exprFast struct {
-	kind  exprFastKind
-	op    string
-	left  exprOperand
-	right exprOperand
-}
-
 type exprOp byte
 
 const (
@@ -152,6 +235,23 @@ const (
 	exprBetween
 	exprExists
 	exprEmpty
+	exprUnary       // text: "not" | "neg"
+	exprIndexOp     // pop idx, pop base, push base[idx]
+	exprPart        // text: field name; replace top with top.field (nil-safe)
+	exprRange       // pop hi, pop lo, push list; n=1 inclusive, n=0 exclusive
+	exprIs          // text: "null"|"empty"|"true"|"false", n=1 negated
+	exprToBool      // replace top with truthy(top)
+	exprPop         // discard top
+	exprJump        // n: target instruction index
+	exprJumpIfFalse // pop; jump to n when not truthy
+	exprJumpIfTrue  // pop; jump to n when truthy
+	// exprJumpIfNotNil jumps to n keeping the top of stack when it is
+	// non-nil (null-coalescing); otherwise execution falls through with the
+	// nil still on the stack for the following exprPop.
+	exprJumpIfNotNil
+	// exprJumpIfPresent is like exprJumpIfNotNil but also requires the value
+	// to be non-empty (coalesce semantics).
+	exprJumpIfPresent
 )
 
 type exprInstr struct {
@@ -162,30 +262,50 @@ type exprInstr struct {
 	parts []string
 }
 
+// CompileExpression syntax-checks raw and, for the VM-supported subset,
+// compiles it to bytecode. Syntax errors are reported here, without needing
+// variables; data problems (missing fields, division by zero, capability
+// denials) surface at Eval time.
 func CompileExpression(raw string) (*ExpressionProgram, error) {
-	exprProgramCache.RLock()
-	if prog, ok := exprProgramCache.m[raw]; ok {
-		exprProgramCache.RUnlock()
+	if prog, ok := exprProgramCache.get(raw); ok {
 		return prog, nil
 	}
-	exprProgramCache.RUnlock()
-	toks, err := exprTokens(raw)
-	if err != nil {
-		return nil, err
-	}
-	_ = toks
-	if err := checkExprSyntax(raw); err != nil {
-		return nil, err
-	}
+	trimmed := strings.TrimSpace(raw)
 	prog := &ExpressionProgram{Raw: raw}
-	exprProgramCache.Lock()
-	if existing, ok := exprProgramCache.m[raw]; ok {
-		exprProgramCache.Unlock()
-		return existing, nil
+	switch {
+	case trimmed == "":
+		prog.fallback = "empty expression"
+	case strings.HasPrefix(trimmed, "match ") || strings.HasPrefix(trimmed, "match("):
+		if err := checkExprSyntax(raw); err != nil {
+			return nil, err
+		}
+		prog.fallback = "match program"
+	case isLetExpr(trimmed):
+		if err := checkExprSyntax(raw); err != nil {
+			return nil, err
+		}
+		prog.fallback = "let expression"
+	default:
+		if err := checkExprSyntax(raw); err != nil {
+			return nil, err
+		}
+		toks, err := exprTokens(raw)
+		if err != nil {
+			return nil, err
+		}
+		code, maxStack, depth, err := compileExprVM(toks)
+		if err != nil {
+			// Outside the VM subset (lambda, comprehension, ...): the
+			// interpreter evaluates it. Syntax was already validated above.
+			prog.fallback = err.Error()
+		} else {
+			prog.Instr = code
+			prog.maxStack = maxStack
+			prog.depth = depth
+			prog.scalar = maxStack <= 8 && isScalarProgram(code)
+		}
 	}
-	exprProgramCache.m[raw] = prog
-	exprProgramCache.Unlock()
-	return prog, nil
+	return exprProgramCache.put(raw, prog), nil
 }
 
 func (p *ExpressionProgram) Eval(vars map[string]any, opts *EvalOptions) (any, error) {
@@ -198,71 +318,124 @@ func (p *ExpressionProgram) Eval(vars map[string]any, opts *EvalOptions) (any, e
 	if len(p.Instr) == 0 {
 		return evalProgramRaw(p.Raw, vars, opts)
 	}
-	if p.fast.kind != exprFastNone {
-		return p.evalFast(vars)
+	if opts.MaxDepth > 0 && p.depth > opts.MaxDepth {
+		return nil, fmt.Errorf("expression nesting depth %d exceeds limit %d", p.depth, opts.MaxDepth)
 	}
-	var stack [2]any
+	if p.scalar {
+		return p.evalVMScalar(vars, opts)
+	}
+	return p.evalVM(vars, opts)
+}
+
+func isScalarProgram(code []exprInstr) bool {
+	for _, in := range code {
+		switch in.op {
+		case exprPushConst, exprPushRef, exprBinary, exprBetween, exprExists,
+			exprEmpty, exprUnary, exprPart, exprIs, exprToBool, exprPop,
+			exprJump, exprJumpIfFalse, exprJumpIfTrue, exprJumpIfNotNil,
+			exprJumpIfPresent:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// evalVMScalar runs scalar programs on a fixed stack array with no slice
+// header, so the stack itself does not escape to the heap.
+func (p *ExpressionProgram) evalVMScalar(vars map[string]any, opts *EvalOptions) (any, error) {
+	var stack [8]any
 	sp := 0
-	for _, in := range p.Instr {
+	maxSteps := opts.maxSteps()
+	steps := 0
+	for pc := 0; pc < len(p.Instr); pc++ {
+		steps++
+		if steps > maxSteps {
+			return nil, fmt.Errorf("expression step limit %d exceeded", maxSteps)
+		}
+		in := &p.Instr[pc]
 		switch in.op {
 		case exprPushConst:
-			if sp >= len(stack) {
-				return p.evalHeap(vars, opts)
-			}
 			stack[sp] = in.value
 			sp++
 		case exprPushRef:
-			if sp >= len(stack) {
-				return p.evalHeap(vars, opts)
-			}
 			stack[sp] = lookupParts(vars, in.parts)
 			sp++
-		case exprMakeList:
-			start := sp - in.n
-			xs := make([]any, in.n)
-			copy(xs, stack[start:sp])
-			clear(stack[start:sp])
-			sp = start
-			stack[sp] = xs
-			sp++
-		case exprCall:
-			start := sp - in.n
-			v, err := evalCall(in.text, stack[start:sp], opts)
-			if err != nil {
-				return nil, err
-			}
-			clear(stack[start:sp])
-			sp = start
-			stack[sp] = v
-			sp++
 		case exprBinary:
-			b := stack[sp-1]
-			a := stack[sp-2]
-			stack[sp-1] = nil
-			stack[sp-2] = nil
-			sp -= 2
-			v, err := evalOp(in.text, a, b)
+			v, err := vmBinary(in.text, stack[sp-2], stack[sp-1])
 			if err != nil {
 				return nil, err
 			}
-			stack[sp] = v
-			sp++
+			sp--
+			stack[sp-1] = v
 		case exprBetween:
-			hi := stack[sp-1]
-			lo := stack[sp-2]
-			v := stack[sp-3]
-			clear(stack[sp-3 : sp])
-			sp -= 3
-			cl, okl := compare(v, lo)
-			ch, okh := compare(v, hi)
-			stack[sp] = okl && okh && cl >= 0 && ch <= 0
-			sp++
+			cl, okl := compare(stack[sp-3], stack[sp-2])
+			ch, okh := compare(stack[sp-3], stack[sp-1])
+			sp -= 2
+			stack[sp-1] = okl && okh && cl >= 0 && ch <= 0
 		case exprExists:
-			i := sp - 1
-			stack[i] = stack[i] != nil
+			stack[sp-1] = stack[sp-1] != nil
 		case exprEmpty:
-			i := sp - 1
-			stack[i] = isEmpty(stack[i])
+			stack[sp-1] = isEmpty(stack[sp-1])
+		case exprUnary:
+			if in.text == "not" {
+				stack[sp-1] = !truthy(stack[sp-1])
+			} else {
+				f, ok := num(stack[sp-1])
+				if !ok {
+					return nil, fmt.Errorf("unary - requires numeric value")
+				}
+				stack[sp-1] = -f
+			}
+		case exprPart:
+			stack[sp-1] = lookupPart(stack[sp-1], in.text)
+		case exprIs:
+			top := stack[sp-1]
+			var r bool
+			switch in.text {
+			case "null":
+				r = top == nil
+			case "empty":
+				r = isEmpty(top)
+			case "true":
+				r = truthy(top)
+			case "false":
+				r = !truthy(top)
+			}
+			if in.n == 1 {
+				r = !r
+			}
+			stack[sp-1] = r
+		case exprToBool:
+			stack[sp-1] = truthy(stack[sp-1])
+		case exprPop:
+			sp--
+			stack[sp] = nil
+		case exprJump:
+			pc = in.n - 1
+		case exprJumpIfFalse:
+			sp--
+			if !truthy(stack[sp]) {
+				pc = in.n - 1
+			}
+			stack[sp] = nil
+		case exprJumpIfTrue:
+			sp--
+			if truthy(stack[sp]) {
+				pc = in.n - 1
+			}
+			stack[sp] = nil
+		case exprJumpIfNotNil:
+			if stack[sp-1] != nil {
+				pc = in.n - 1
+			}
+		case exprJumpIfPresent:
+			top := stack[sp-1]
+			if top != nil && !isEmpty(top) {
+				pc = in.n - 1
+			}
+		default:
+			return p.evalVM(vars, opts)
 		}
 	}
 	if sp == 0 {
@@ -271,227 +444,417 @@ func (p *ExpressionProgram) Eval(vars map[string]any, opts *EvalOptions) (any, e
 	return stack[sp-1], nil
 }
 
-func (p *ExpressionProgram) evalFast(vars map[string]any) (any, error) {
-	left := p.fast.left.eval(vars)
-	switch p.fast.kind {
-	case exprFastUnary:
-		if p.fast.op == "exists" {
-			return left != nil, nil
+func (p *ExpressionProgram) evalVM(vars map[string]any, opts *EvalOptions) (any, error) {
+	// Small expressions run on a stack-allocated array; only deeper programs
+	// allocate a heap stack sized exactly to the compiled max depth.
+	var small [8]any
+	var stack []any
+	need := p.maxStack
+	if need == 0 {
+		need = len(p.Instr) // hand-built program: depth cannot exceed length
+	}
+	if need <= len(small) {
+		stack = small[:]
+	} else {
+		stack = make([]any, need)
+	}
+	sp := 0
+	maxSteps := opts.maxSteps()
+	steps := 0
+	for pc := 0; pc < len(p.Instr); pc++ {
+		steps++
+		if steps > maxSteps {
+			return nil, fmt.Errorf("expression step limit %d exceeded", maxSteps)
 		}
-		return isEmpty(left), nil
-	case exprFastBinary:
-		right := p.fast.right.eval(vars)
-		return evalOp(p.fast.op, left, right)
-	default:
-		return nil, nil
-	}
-}
-
-func (o exprOperand) eval(vars map[string]any) any {
-	if o.kind == exprOperandRef {
-		return lookupParts(vars, o.parts)
-	}
-	return o.value
-}
-
-func (p *ExpressionProgram) evalHeap(vars map[string]any, opts *EvalOptions) (any, error) {
-	stack := make([]any, 0, len(p.Instr))
-	for _, in := range p.Instr {
+		in := &p.Instr[pc]
 		switch in.op {
 		case exprPushConst:
-			stack = append(stack, in.value)
+			stack[sp] = in.value
+			sp++
 		case exprPushRef:
-			stack = append(stack, lookupParts(vars, in.parts))
+			stack[sp] = lookupParts(vars, in.parts)
+			sp++
 		case exprMakeList:
-			start := len(stack) - in.n
+			start := sp - in.n
 			xs := make([]any, in.n)
-			copy(xs, stack[start:])
-			stack = stack[:start]
-			stack = append(stack, xs)
+			copy(xs, stack[start:sp])
+			stack[start] = xs
+			sp = start + 1
 		case exprCall:
-			start := len(stack) - in.n
-			v, err := evalCall(in.text, stack[start:], opts)
+			start := sp - in.n
+			v, err := evalCall(in.text, stack[start:sp], opts)
 			if err != nil {
 				return nil, err
 			}
-			stack = stack[:start]
-			stack = append(stack, v)
+			stack[start] = v
+			sp = start + 1
 		case exprBinary:
-			b := stack[len(stack)-1]
-			a := stack[len(stack)-2]
-			stack = stack[:len(stack)-2]
-			v, err := evalOp(in.text, a, b)
+			b := stack[sp-1]
+			a := stack[sp-2]
+			v, err := vmBinary(in.text, a, b)
 			if err != nil {
 				return nil, err
 			}
-			stack = append(stack, v)
+			stack[sp-2] = v
+			sp--
 		case exprBetween:
-			hi := stack[len(stack)-1]
-			lo := stack[len(stack)-2]
-			v := stack[len(stack)-3]
-			stack = stack[:len(stack)-3]
+			hi := stack[sp-1]
+			lo := stack[sp-2]
+			v := stack[sp-3]
 			cl, okl := compare(v, lo)
 			ch, okh := compare(v, hi)
-			stack = append(stack, okl && okh && cl >= 0 && ch <= 0)
+			stack[sp-3] = okl && okh && cl >= 0 && ch <= 0
+			sp -= 2
 		case exprExists:
-			i := len(stack) - 1
-			stack[i] = stack[i] != nil
+			stack[sp-1] = stack[sp-1] != nil
 		case exprEmpty:
-			i := len(stack) - 1
-			stack[i] = isEmpty(stack[i])
+			stack[sp-1] = isEmpty(stack[sp-1])
+		case exprUnary:
+			top := stack[sp-1]
+			if in.text == "not" {
+				stack[sp-1] = !truthy(top)
+			} else {
+				f, ok := num(top)
+				if !ok {
+					return nil, fmt.Errorf("unary - requires numeric value")
+				}
+				stack[sp-1] = -f
+			}
+		case exprIndexOp:
+			idx := stack[sp-1]
+			base := stack[sp-2]
+			v, err := exprIndex(base, idx)
+			if err != nil {
+				return nil, err
+			}
+			stack[sp-2] = v
+			sp--
+		case exprPart:
+			stack[sp-1] = lookupPart(stack[sp-1], in.text)
+		case exprRange:
+			hi := stack[sp-1]
+			lo := stack[sp-2]
+			v, err := makeRangeValues(lo, hi, in.n == 1)
+			if err != nil {
+				return nil, err
+			}
+			stack[sp-2] = v
+			sp--
+		case exprIs:
+			top := stack[sp-1]
+			var r bool
+			switch in.text {
+			case "null":
+				r = top == nil
+			case "empty":
+				r = isEmpty(top)
+			case "true":
+				r = truthy(top)
+			case "false":
+				r = !truthy(top)
+			}
+			if in.n == 1 {
+				r = !r
+			}
+			stack[sp-1] = r
+		case exprToBool:
+			stack[sp-1] = truthy(stack[sp-1])
+		case exprPop:
+			sp--
+			stack[sp] = nil
+		case exprJump:
+			pc = in.n - 1
+		case exprJumpIfFalse:
+			top := stack[sp-1]
+			sp--
+			stack[sp] = nil
+			if !truthy(top) {
+				pc = in.n - 1
+			}
+		case exprJumpIfTrue:
+			top := stack[sp-1]
+			sp--
+			stack[sp] = nil
+			if truthy(top) {
+				pc = in.n - 1
+			}
+		case exprJumpIfNotNil:
+			if stack[sp-1] != nil {
+				pc = in.n - 1
+			}
+		case exprJumpIfPresent:
+			top := stack[sp-1]
+			if top != nil && !isEmpty(top) {
+				pc = in.n - 1
+			}
 		}
 	}
 	if len(stack) == 0 {
 		return nil, nil
 	}
-	return stack[len(stack)-1], nil
+	return stack[sp-1], nil
 }
 
-type exprCompiler struct {
-	toks []token
-	pos  int
-}
-
-func (c *exprCompiler) primary() ([]exprInstr, any, bool, error) {
-	t := c.next()
-	switch t.kind {
-	case tokString:
-		return nil, t.text, true, nil
-	case tokNumber:
-		return nil, parseNumber(t).ToInterface(false), true, nil
-	case tokLBracket:
-		var code []exprInstr
-		var consts []any
-		allConst := true
-		count := 0
-		for c.peek().kind != tokRBracket && c.peek().kind != tokEOF {
-			itemCode, itemConst, itemIsConst, err := c.primary()
-			if err != nil {
-				return nil, nil, false, err
+// vmBinary fast-paths numeric/string/bool scalar operations without the
+// string-normalizing evalOp switch; everything else delegates to evalOp so
+// semantics stay identical to the interpreter.
+func vmBinary(op string, a, b any) (any, error) {
+	switch op {
+	case "+", "-", "*", "/":
+		af, aok := num(a)
+		bf, bok := num(b)
+		if aok && bok {
+			switch op {
+			case "+":
+				return af + bf, nil
+			case "-":
+				return af - bf, nil
+			case "*":
+				return af * bf, nil
+			default:
+				if bf == 0 {
+					return nil, fmt.Errorf("division by zero")
+				}
+				return af / bf, nil
 			}
-			count++
-			if allConst && itemIsConst {
-				consts = append(consts, itemConst)
-			} else {
-				if allConst {
-					code = make([]exprInstr, 0, count+2)
-					for _, v := range consts {
-						code = append(code, exprInstr{op: exprPushConst, value: v})
+		}
+	case "==", "!=":
+		if af, aok := num(a); aok {
+			if bf, bok := num(b); bok {
+				if op == "==" {
+					return af == bf, nil
+				}
+				return af != bf, nil
+			}
+		}
+		if as, aok := a.(string); aok {
+			if bs, bok := b.(string); bok {
+				if op == "==" {
+					return as == bs, nil
+				}
+				return as != bs, nil
+			}
+		}
+		if ab, aok := a.(bool); aok {
+			if bb, bok := b.(bool); bok {
+				if op == "==" {
+					return ab == bb, nil
+				}
+				return ab != bb, nil
+			}
+		}
+	case ">", ">=", "<", "<=":
+		if af, aok := num(a); aok {
+			if bf, bok := num(b); bok {
+				switch op {
+				case ">":
+					return af > bf, nil
+				case ">=":
+					return af >= bf, nil
+				case "<":
+					return af < bf, nil
+				default:
+					return af <= bf, nil
+				}
+			}
+		}
+	}
+	return evalOp(op, a, b)
+}
+
+var errVMFallback = fmt.Errorf("expression outside VM subset")
+
+// errVMStop tells parseExpr to stop consuming infix operators (precedence),
+// mirroring the interpreter returning the left operand.
+var errVMStop = fmt.Errorf("vm stop")
+
+func vmFallbackf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", errVMFallback, fmt.Sprintf(format, args...))
+}
+
+// vmCompiler compiles the token stream to bytecode. It mirrors the
+// interpreter's precedence and semantics for the supported subset and
+// returns errVMFallback for anything else (lambdas, comprehensions, object
+// literals, pattern constructors in operand position, ...).
+type vmCompiler struct {
+	toks     []token
+	pos      int
+	code     []exprInstr
+	depth    int
+	maxDepth int
+}
+
+func compileExprVM(toks []token) (code []exprInstr, maxStack int, depth int, err error) {
+	c := &vmCompiler{toks: toks}
+	if err := c.parseExpr(0); err != nil {
+		return nil, 0, 0, err
+	}
+	if t := c.peek(); t.kind != tokEOF && t.kind != tokNewline {
+		return nil, 0, 0, vmFallbackf("leftover token %q", t.text)
+	}
+	folded := peepholeConstFold(c.code)
+	return folded, vmMaxStack(folded), c.maxDepth, nil
+}
+
+// peepholeConstFold folds constant list literals that are consumed directly
+// by membership operators (has_any/in/...) into a single constant push, and
+// folds pure scalar calls over constants. Folded lists are never exposed to
+// callers (the operator only reads them), so sharing them across
+// evaluations is safe. Jump targets are remapped; a fold is skipped when a
+// jump lands inside the folded segment.
+func peepholeConstFold(code []exprInstr) []exprInstr {
+	jumpTargets := map[int]bool{}
+	for _, in := range code {
+		switch in.op {
+		case exprJump, exprJumpIfFalse, exprJumpIfTrue, exprJumpIfNotNil, exprJumpIfPresent:
+			jumpTargets[in.n] = true
+		}
+	}
+	out := make([]exprInstr, 0, len(code))
+	remap := make([]int, len(code)+1)
+	i := 0
+	for i < len(code) {
+		remap[i] = len(out)
+		// Constant list consumed by a membership operator.
+		if code[i].op == exprPushConst {
+			j := i
+			for j < len(code) && code[j].op == exprPushConst {
+				j++
+			}
+			if j+1 < len(code) && code[j].op == exprMakeList && code[j].n == j-i &&
+				code[j+1].op == exprBinary && isMembershipOp(code[j+1].text) &&
+				!anyJumpInside(jumpTargets, i+1, j+1) {
+				xs := make([]any, 0, j-i)
+				for k := i; k < j; k++ {
+					xs = append(xs, code[k].value)
+				}
+				out = append(out, exprInstr{op: exprPushConst, value: xs})
+				for k := i + 1; k <= j; k++ {
+					remap[k] = len(out)
+				}
+				i = j + 1
+				continue
+			}
+			// Pure scalar call over constants: regex("..."), len("abc"), ...
+			if j < len(code) && code[j].op == exprCall && code[j].n == j-i &&
+				isPureConstCall(code[j].text) && !anyJumpInside(jumpTargets, i+1, j) {
+				args := make([]any, 0, j-i)
+				for k := i; k < j; k++ {
+					args = append(args, code[k].value)
+				}
+				if v, err := evalCall(code[j].text, args, defaultEvalOptions()); err == nil && isScalarConst(v) {
+					out = append(out, exprInstr{op: exprPushConst, value: v})
+					for k := i + 1; k <= j; k++ {
+						remap[k] = len(out)
 					}
-					allConst = false
+					i = j + 1
+					continue
 				}
-				code = append(code, materializeExpr(itemCode, itemConst, itemIsConst)...)
-			}
-			if c.peek().kind == tokComma {
-				c.next()
 			}
 		}
-		if c.peek().kind == tokRBracket {
-			c.next()
-		}
-		if allConst {
-			return nil, consts, true, nil
-		}
-		code = append(code, exprInstr{op: exprMakeList, n: count})
-		return code, nil, false, nil
-	case tokIdent:
-		if t.text == "true" && c.peek().kind != tokDot {
-			return nil, true, true, nil
-		}
-		if t.text == "false" && c.peek().kind != tokDot {
-			return nil, false, true, nil
-		}
-		if t.text == "null" && c.peek().kind != tokDot {
-			return nil, nil, true, nil
-		}
-		parts := c.collectParts(t)
-		if len(parts) == 2 && parts[0] == "time" && parts[1] == "now" && c.peek().kind != tokLParen {
-			return []exprInstr{{op: exprCall, text: "now"}}, nil, false, nil
-		}
-		if c.peek().kind == tokLParen {
-			name := strings.Join(parts, ".")
-			return c.call(name)
-		}
-		return []exprInstr{{op: exprPushRef, parts: parts}}, nil, false, nil
-	default:
-		return nil, nil, false, fmt.Errorf("unexpected expression token %q", t.text)
+		out = append(out, code[i])
+		i++
 	}
+	remap[len(code)] = len(out)
+	for idx := range out {
+		switch out[idx].op {
+		case exprJump, exprJumpIfFalse, exprJumpIfTrue, exprJumpIfNotNil, exprJumpIfPresent:
+			if out[idx].n >= 0 && out[idx].n <= len(code) {
+				out[idx].n = remap[out[idx].n]
+			}
+		}
+	}
+	return out
 }
 
-func (c *exprCompiler) call(name string) ([]exprInstr, any, bool, error) {
-	c.next()
-	var code []exprInstr
-	var constArgs []any
-	allConst := true
-	count := 0
-	for c.peek().kind != tokRParen && c.peek().kind != tokEOF {
-		argCode, argConst, argIsConst, err := c.primary()
-		if err != nil {
-			return nil, nil, false, err
-		}
-		count++
-		if allConst && argIsConst {
-			constArgs = append(constArgs, argConst)
-		} else {
-			if allConst {
-				code = make([]exprInstr, 0, count+2)
-				for _, v := range constArgs {
-					code = append(code, exprInstr{op: exprPushConst, value: v})
-				}
-				allConst = false
-			}
-			code = append(code, materializeExpr(argCode, argConst, argIsConst)...)
-		}
-		if c.peek().kind == tokComma {
-			c.next()
+func anyJumpInside(targets map[int]bool, lo, hi int) bool {
+	for t := lo; t < hi; t++ {
+		if targets[t] {
+			return true
 		}
 	}
-	if c.peek().kind == tokRParen {
-		c.next()
-	}
-	if allConst && pureConstCall(name) {
-		v, err := evalCall(name, constArgs, defaultEvalOptions())
-		return nil, v, err == nil, err
-	}
-	if allConst {
-		code = make([]exprInstr, 0, len(constArgs)+1)
-		for _, v := range constArgs {
-			code = append(code, exprInstr{op: exprPushConst, value: v})
-		}
-	}
-	code = append(code, exprInstr{op: exprCall, text: name, n: count})
-	return code, nil, false, nil
+	return false
 }
 
-func pureConstCall(name string) bool {
-	switch name {
-	case "abs", "acos", "append", "asin", "atan", "at", "avg", "between", "bool", "ceil", "clamp", "coalesce", "compact", "concat", "contains", "cos", "difference", "duration", "empty", "endswith", "ends_with", "entries", "exists", "exp", "first", "flatten", "float", "floor", "get", "has_key", "has_path", "ilike", "in", "index_of", "int", "intersect", "intersection", "join", "json", "keys", "last", "last_index_of", "like", "ln", "log", "log10", "max", "median", "merge", "min", "not_between", "not_empty", "not_in", "omit", "pad_left", "pad_right", "pick", "product", "pow", "prepend", "push", "range", "regex", "regex_match", "regex_replace", "repeat", "reverse", "round", "sin", "sign", "slice", "sort", "split", "sqrt", "startswith", "starts_with", "str", "string", "substr", "substring", "sum", "tan", "title", "to_bool", "to_float", "to_int", "to_string", "trim", "trim_prefix", "trim_suffix", "union", "unique", "values", "without":
+func isMembershipOp(op string) bool {
+	switch op {
+	case "has_any", "has_all", "not_has_any", "not_has_all", "in", "not_in":
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-func materializeExpr(code []exprInstr, constValue any, isConst bool) []exprInstr {
-	if isConst {
-		return []exprInstr{{op: exprPushConst, value: constValue}}
+func isPureConstCall(name string) bool {
+	switch name {
+	case "regex", "len", "length", "upper", "lower", "trim", "title",
+		"abs", "floor", "ceil", "round", "sqrt", "sign",
+		"starts_with", "startswith", "ends_with", "endswith",
+		"contains", "index_of", "last_index_of", "empty", "exists":
+		return true
 	}
-	return code
+	return false
 }
 
-func (c *exprCompiler) collectParts(first token) []string {
-	if c.peek().kind != tokDot {
-		return []string{first.text}
+func isScalarConst(v any) bool {
+	switch v.(type) {
+	case nil, bool, string, int, int64, float64, *regexp.Regexp:
+		return true
 	}
-	parts := []string{first.text}
-	for c.peek().kind == tokDot {
-		c.next()
-		parts = append(parts, c.next().text)
-	}
-	return parts
+	return false
 }
 
-func (c *exprCompiler) next() token {
+func vmMaxStack(code []exprInstr) int {
+	depth, max := 0, 0
+	for _, in := range code {
+		switch in.op {
+		case exprPushConst, exprPushRef:
+			depth++
+		case exprMakeList, exprCall:
+			depth -= in.n - 1
+		case exprBinary, exprIndexOp, exprRange:
+			depth--
+		case exprBetween:
+			depth -= 2
+		case exprPop, exprJumpIfFalse, exprJumpIfTrue:
+			depth--
+		}
+		if depth > max {
+			max = depth
+		}
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	if max < 1 {
+		max = 1
+	}
+	return max
+}
+
+func (c *vmCompiler) emit(in exprInstr) int {
+	c.code = append(c.code, in)
+	return len(c.code) - 1
+}
+
+func (c *vmCompiler) patch(at, target int) {
+	c.code[at].n = target
+}
+
+func (c *vmCompiler) peek() token {
+	if c.pos >= len(c.toks) {
+		return token{kind: tokEOF}
+	}
+	return c.toks[c.pos]
+}
+
+func (c *vmCompiler) peekN(n int) token {
+	if c.pos+n >= len(c.toks) {
+		return token{kind: tokEOF}
+	}
+	return c.toks[c.pos+n]
+}
+
+func (c *vmCompiler) next() token {
 	t := c.peek()
 	if c.pos < len(c.toks) {
 		c.pos++
@@ -499,23 +862,680 @@ func (c *exprCompiler) next() token {
 	return t
 }
 
-func (c *exprCompiler) peek() token {
-	if c.pos >= len(c.toks) {
-		return token{kind: tokEOF}
+func (c *vmCompiler) enter() error {
+	c.depth++
+	if c.depth > c.maxDepth {
+		c.maxDepth = c.depth
 	}
-	return c.toks[c.pos]
+	if c.depth > defaultMaxExprDepth {
+		return vmFallbackf("nesting too deep for VM")
+	}
+	return nil
+}
+
+func (c *vmCompiler) parseExpr(minPrec int) error {
+	if err := c.enter(); err != nil {
+		return err
+	}
+	defer func() { c.depth-- }()
+	if err := c.prefix(); err != nil {
+		return err
+	}
+	for {
+		t := c.peek()
+		if t.kind == tokEOF || t.kind == tokNewline || t.kind == tokRBrace ||
+			t.kind == tokRParen || t.kind == tokRBracket || t.kind == tokComma {
+			return nil
+		}
+		// Postfix index: expr[idx]
+		if t.kind == tokLBracket {
+			if 8 < minPrec {
+				return nil
+			}
+			c.next()
+			if err := c.parseExpr(0); err != nil {
+				return err
+			}
+			if c.peek().kind != tokRBracket {
+				return vmFallbackf("expected ']'")
+			}
+			c.next()
+			c.emit(exprInstr{op: exprIndexOp})
+			continue
+		}
+		// Optional chaining: expr?.field (nil-safe part access)
+		if t.text == "?" && c.peekN(1).kind == tokDot {
+			if 8 < minPrec {
+				return nil
+			}
+			c.next()
+			c.next()
+			name := c.next()
+			if name.kind != tokIdent {
+				return vmFallbackf("expected field name after '?.'")
+			}
+			c.emit(exprInstr{op: exprPart, text: name.text})
+			continue
+		}
+		// Plain part access after call/index/optional chain: expr.field
+		if t.kind == tokDot && c.peekN(1).kind == tokIdent {
+			if 8 < minPrec {
+				return nil
+			}
+			c.next()
+			name := c.next()
+			c.emit(exprInstr{op: exprPart, text: name.text})
+			continue
+		}
+		// Range: lo..hi / lo..<hi
+		if t.kind == tokDot && c.peekN(1).kind == tokDot {
+			if 4 < minPrec {
+				return nil
+			}
+			c.next()
+			c.next()
+			inclusive := 1
+			if c.peek().text == "<" {
+				c.next()
+				inclusive = 0
+			}
+			if err := c.parseExpr(5); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprRange, n: inclusive})
+			continue
+		}
+		low := strings.ToLower(t.text)
+		if low == "exists" || low == "empty" {
+			if 8 < minPrec {
+				return nil
+			}
+			c.next()
+			if low == "exists" {
+				c.emit(exprInstr{op: exprExists})
+			} else {
+				c.emit(exprInstr{op: exprEmpty})
+			}
+			continue
+		}
+		if low == "is" {
+			if 4 < minPrec {
+				return nil
+			}
+			c.next()
+			neg := 0
+			if strings.EqualFold(c.peek().text, "not") {
+				neg = 1
+				c.next()
+			}
+			switch strings.ToLower(c.peek().text) {
+			case "null", "nil":
+				c.next()
+				c.emit(exprInstr{op: exprIs, text: "null", n: neg})
+			case "empty":
+				c.next()
+				c.emit(exprInstr{op: exprIs, text: "empty", n: neg})
+			case "true":
+				c.next()
+				c.emit(exprInstr{op: exprIs, text: "true", n: neg})
+			case "false":
+				c.next()
+				c.emit(exprInstr{op: exprIs, text: "false", n: neg})
+			default:
+				if err := c.parseExpr(5); err != nil {
+					return err
+				}
+				op := "=="
+				if neg == 1 {
+					op = "!="
+				}
+				c.emit(exprInstr{op: exprBinary, text: op})
+			}
+			continue
+		}
+		if low == "not" {
+			if err := c.compileNotInfix(minPrec); err != nil {
+				if err == errVMStop {
+					return nil
+				}
+				return err
+			}
+			continue
+		}
+		if low == "between" {
+			if 4 < minPrec {
+				return nil
+			}
+			if err := c.compileBetween(false); err != nil {
+				return err
+			}
+			continue
+		}
+		if low == "in" {
+			if 4 < minPrec {
+				return nil
+			}
+			c.next()
+			if err := c.compileInOperand(); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprBinary, text: "in"})
+			continue
+		}
+		// Pipe: expr |> fn(args...) == fn(expr, args...)
+		if t.text == "|" && c.peekN(1).text == ">" {
+			if 1 < minPrec {
+				return nil
+			}
+			c.next()
+			c.next()
+			if err := c.compilePipeTarget(); err != nil {
+				return err
+			}
+			continue
+		}
+		// Null coalescing: expr ?? fallback (right side only when nil)
+		if t.text == "?" && c.peekN(1).text == "?" {
+			if 1 < minPrec {
+				return nil
+			}
+			c.next()
+			c.next()
+			jump := c.emit(exprInstr{op: exprJumpIfNotNil})
+			c.emit(exprInstr{op: exprPop})
+			if err := c.parseExpr(2); err != nil {
+				return err
+			}
+			c.patch(jump, len(c.code))
+			continue
+		}
+		// Ternary: cond ? then : else (only the taken branch runs)
+		if t.text == "?" {
+			if 1 < minPrec {
+				return nil
+			}
+			c.next()
+			jumpElse := c.emit(exprInstr{op: exprJumpIfFalse})
+			if err := c.parseExpr(0); err != nil {
+				return err
+			}
+			if c.peek().text != ":" {
+				return vmFallbackf("expected ':' in ternary")
+			}
+			c.next()
+			jumpEnd := c.emit(exprInstr{op: exprJump})
+			c.patch(jumpElse, len(c.code))
+			if err := c.parseExpr(1); err != nil {
+				return err
+			}
+			c.patch(jumpEnd, len(c.code))
+			continue
+		}
+		op := t.text
+		if t.kind == tokIdent {
+			op = strings.ToLower(op)
+		}
+		prec, ok := infixPrecedence(op)
+		if !ok || prec < minPrec {
+			return nil
+		}
+		c.next()
+		// Short-circuit boolean operators compile to jumps so the right
+		// side is never executed when the left side decides the result.
+		if op == "and" || op == "&&" {
+			jumpFalse := c.emit(exprInstr{op: exprJumpIfFalse})
+			if err := c.parseExpr(prec + 1); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprToBool})
+			jumpEnd := c.emit(exprInstr{op: exprJump})
+			c.patch(jumpFalse, len(c.code))
+			c.emit(exprInstr{op: exprPushConst, value: false})
+			c.patch(jumpEnd, len(c.code))
+			continue
+		}
+		if op == "or" || op == "||" {
+			jumpTrue := c.emit(exprInstr{op: exprJumpIfTrue})
+			if err := c.parseExpr(prec + 1); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprToBool})
+			jumpEnd := c.emit(exprInstr{op: exprJump})
+			c.patch(jumpTrue, len(c.code))
+			c.emit(exprInstr{op: exprPushConst, value: true})
+			c.patch(jumpEnd, len(c.code))
+			continue
+		}
+		if err := c.parseExpr(prec + 1); err != nil {
+			return err
+		}
+		c.emit(exprInstr{op: exprBinary, text: op})
+	}
+}
+
+func (c *vmCompiler) compileNotInfix(minPrec int) error {
+	nextLow := strings.ToLower(c.peekN(1).text)
+	switch nextLow {
+	case "exists", "empty":
+		if 8 < minPrec {
+			return errVMStop
+		}
+		c.next()
+		c.next()
+		if nextLow == "exists" {
+			c.emit(exprInstr{op: exprExists})
+		} else {
+			c.emit(exprInstr{op: exprEmpty})
+		}
+		c.emit(exprInstr{op: exprUnary, text: "not"})
+		return nil
+	case "between":
+		if 4 < minPrec {
+			return errVMStop
+		}
+		c.next() // not
+		return c.compileBetween(true)
+	case "in":
+		if 4 < minPrec {
+			return errVMStop
+		}
+		c.next()
+		c.next()
+		if err := c.compileInOperand(); err != nil {
+			return err
+		}
+		c.emit(exprInstr{op: exprBinary, text: "not_in"})
+		return nil
+	}
+	negated := map[string]string{
+		"like": "not_like", "ilike": "not_ilike", "matches": "not_matches",
+		"contains": "not_contains", "has": "not_contains",
+		"has_any": "not_has_any", "has_all": "not_has_all",
+		"starts_with": "not_starts_with", "startswith": "not_starts_with",
+		"ends_with": "not_ends_with", "endswith": "not_ends_with",
+		"equals": "!=",
+	}
+	op, ok := negated[nextLow]
+	if !ok {
+		return errVMFallback
+	}
+	if 4 < minPrec {
+		return errVMStop
+	}
+	c.next()
+	c.next()
+	if err := c.parseExpr(5); err != nil {
+		return err
+	}
+	c.emit(exprInstr{op: exprBinary, text: op})
+	return nil
+}
+
+func (c *vmCompiler) compileBetween(negated bool) error {
+	c.next() // between
+	if err := c.parseExpr(4); err != nil {
+		return err
+	}
+	if !strings.EqualFold(c.peek().text, "and") {
+		return vmFallbackf("expected 'AND' in between")
+	}
+	c.next()
+	if err := c.parseExpr(4); err != nil {
+		return err
+	}
+	c.emit(exprInstr{op: exprBetween})
+	if negated {
+		c.emit(exprInstr{op: exprUnary, text: "not"})
+	}
+	return nil
+}
+
+func (c *vmCompiler) compileInOperand() error {
+	if c.peek().kind == tokLParen {
+		c.next()
+		count := 0
+		for c.peek().kind != tokRParen && c.peek().kind != tokEOF {
+			if err := c.parseExpr(0); err != nil {
+				return err
+			}
+			count++
+			if c.peek().kind == tokComma {
+				c.next()
+			}
+		}
+		if c.peek().kind != tokRParen {
+			return vmFallbackf("expected ')' after IN list")
+		}
+		c.next()
+		c.emit(exprInstr{op: exprMakeList, n: count})
+		return nil
+	}
+	if err := c.parseExpr(5); err != nil {
+		return err
+	}
+	// Allow `x in 1..5` without parentheses.
+	if c.peek().kind == tokDot && c.peekN(1).kind == tokDot {
+		c.next()
+		c.next()
+		inclusive := 1
+		if c.peek().text == "<" {
+			c.next()
+			inclusive = 0
+		}
+		if err := c.parseExpr(5); err != nil {
+			return err
+		}
+		c.emit(exprInstr{op: exprRange, n: inclusive})
+	}
+	return nil
+}
+
+func (c *vmCompiler) compilePipeTarget() error {
+	nameTok := c.next()
+	if nameTok.kind != tokIdent {
+		return vmFallbackf("pipe target must be a function name")
+	}
+	name := nameTok.text
+	for c.peek().kind == tokDot && c.peekN(1).kind == tokIdent {
+		c.next()
+		name += "." + c.next().text
+	}
+	if name == "coalesce" {
+		return vmFallbackf("pipe into coalesce")
+	}
+	argc := 1 // piped value already on the stack
+	if c.peek().kind == tokLParen {
+		c.next()
+		for c.peek().kind != tokRParen && c.peek().kind != tokEOF {
+			if err := c.parseExpr(0); err != nil {
+				return err
+			}
+			argc++
+			if c.peek().kind == tokComma {
+				c.next()
+			}
+		}
+		if c.peek().kind != tokRParen {
+			return vmFallbackf("expected ')' after pipe call")
+		}
+		c.next()
+	}
+	c.emit(exprInstr{op: exprCall, text: name, n: argc})
+	return nil
+}
+
+func (c *vmCompiler) prefix() error {
+	t := c.next()
+	switch t.kind {
+	case tokString:
+		c.emit(exprInstr{op: exprPushConst, value: t.text})
+		return nil
+	case tokNumber:
+		c.emit(exprInstr{op: exprPushConst, value: parseNumber(t).ToInterface(false)})
+		return nil
+	case tokOperator:
+		switch t.text {
+		case "!":
+			if err := c.parseExpr(8); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprUnary, text: "not"})
+			return nil
+		case "-":
+			if err := c.parseExpr(8); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprUnary, text: "neg"})
+			return nil
+		}
+		return vmFallbackf("unexpected token %q", t.text)
+	case tokLParen:
+		if isLambdaStart(c.toks, c.pos-1) {
+			return vmFallbackf("lambda")
+		}
+		if c.peek().kind == tokRParen {
+			c.next()
+			c.emit(exprInstr{op: exprMakeList, n: 0})
+			return nil
+		}
+		if err := c.parseExpr(0); err != nil {
+			return err
+		}
+		if c.peek().kind == tokComma {
+			count := 1
+			for c.peek().kind == tokComma {
+				c.next()
+				if c.peek().kind == tokRParen {
+					break
+				}
+				if err := c.parseExpr(0); err != nil {
+					return err
+				}
+				count++
+			}
+			if c.peek().kind != tokRParen {
+				return vmFallbackf("expected ')'")
+			}
+			c.next()
+			c.emit(exprInstr{op: exprMakeList, n: count})
+			return nil
+		}
+		if c.peek().kind != tokRParen {
+			return vmFallbackf("expected ')'")
+		}
+		c.next()
+		return nil
+	case tokLBracket:
+		if isComprehensionStart(c.toks, c.pos-1) {
+			return vmFallbackf("comprehension")
+		}
+		count := 0
+		for c.peek().kind != tokRBracket && c.peek().kind != tokEOF {
+			if err := c.parseExpr(0); err != nil {
+				return err
+			}
+			count++
+			if c.peek().kind == tokComma {
+				c.next()
+			}
+		}
+		if c.peek().kind != tokRBracket {
+			return vmFallbackf("expected ']'")
+		}
+		c.next()
+		c.emit(exprInstr{op: exprMakeList, n: count})
+		return nil
+	case tokIdent:
+		if isLambdaStart(c.toks, c.pos-1) {
+			return vmFallbackf("lambda")
+		}
+		if strings.EqualFold(t.text, "true") && c.peek().kind != tokDot {
+			c.emit(exprInstr{op: exprPushConst, value: true})
+			return nil
+		}
+		if strings.EqualFold(t.text, "false") && c.peek().kind != tokDot {
+			c.emit(exprInstr{op: exprPushConst, value: false})
+			return nil
+		}
+		if (strings.EqualFold(t.text, "null") || strings.EqualFold(t.text, "nil")) && c.peek().kind != tokDot {
+			c.emit(exprInstr{op: exprPushConst, value: nil})
+			return nil
+		}
+		if strings.EqualFold(t.text, "not") && c.peek().kind != tokDot {
+			if err := c.parseExpr(8); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprUnary, text: "not"})
+			return nil
+		}
+		if t.text == "ANY" && c.peek().kind != tokDot && c.peek().kind != tokLParen {
+			c.emit(exprInstr{op: exprPushConst, value: SymbolANY})
+			return nil
+		}
+		if t.text == "NONE" && c.peek().kind != tokDot && c.peek().kind != tokLParen {
+			c.emit(exprInstr{op: exprPushConst, value: OptionalValue{Present: false}})
+			return nil
+		}
+		// Collect a plain dotted path; stop before ?. so the postfix loop
+		// can emit nil-safe part access.
+		parts := []string{t.text}
+		for c.peek().kind == tokDot && c.peekN(1).kind == tokIdent {
+			c.next()
+			parts = append(parts, c.next().text)
+		}
+		if len(parts) == 2 && parts[0] == "time" && parts[1] == "now" && c.peek().kind != tokLParen {
+			c.emit(exprInstr{op: exprCall, text: "now", n: 0})
+			return nil
+		}
+		if c.peek().kind == tokLParen {
+			return c.call(strings.Join(parts, "."))
+		}
+		c.emit(exprInstr{op: exprPushRef, parts: parts})
+		return nil
+	default:
+		return vmFallbackf("unexpected token %q", t.text)
+	}
+}
+
+func (c *vmCompiler) call(name string) error {
+	c.next() // '('
+	if name == "coalesce" {
+		// Short-circuit: stop at the first present argument; later
+		// arguments are compiled behind jumps and never execute.
+		var jumps []int
+		for c.peek().kind != tokRParen && c.peek().kind != tokEOF {
+			if err := c.parseExpr(0); err != nil {
+				return err
+			}
+			jumps = append(jumps, c.emit(exprInstr{op: exprJumpIfPresent}))
+			c.emit(exprInstr{op: exprPop})
+			if c.peek().kind == tokComma {
+				c.next()
+			}
+		}
+		if c.peek().kind != tokRParen {
+			return vmFallbackf("expected ')' after coalesce arguments")
+		}
+		c.next()
+		c.emit(exprInstr{op: exprPushConst, value: nil})
+		for _, j := range jumps {
+			c.patch(j, len(c.code))
+		}
+		return nil
+	}
+	argc := 0
+	for c.peek().kind != tokRParen && c.peek().kind != tokEOF {
+		if err := c.parseExpr(0); err != nil {
+			return err
+		}
+		argc++
+		if c.peek().kind == tokComma {
+			c.next()
+		}
+	}
+	if c.peek().kind != tokRParen {
+		return vmFallbackf("expected ')' after call arguments")
+	}
+	c.next()
+	c.emit(exprInstr{op: exprCall, text: name, n: argc})
+	return nil
 }
 
 func exprTokens(raw string) ([]token, error) {
-	if cached, ok := exprTokenCache.Load(raw); ok {
-		return cached.([]token), nil
+	if cached, ok := exprTokenCache.get(raw); ok {
+		return cached, nil
 	}
 	toks, errs := lexString("<expr>", raw)
 	if len(errs) > 0 {
 		return nil, errs
 	}
-	exprTokenCache.Store(raw, toks)
-	return toks, nil
+	toks = splitRangeNumberTokens(toks)
+	return exprTokenCache.put(raw, toks), nil
+}
+
+// splitRangeNumberTokens rewrites number tokens that swallowed a range
+// operator: the lexer consumes digits and dots greedily, so "1..10" arrives
+// as one number token and "1..<10" as "1.." followed by "<". Splitting here
+// (expression tokenization only) makes ranges work without touching the
+// document lexer.
+func splitRangeNumberTokens(toks []token) []token {
+	needs := false
+	for _, t := range toks {
+		if t.kind == tokNumber && strings.Contains(t.text, "..") {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return toks
+	}
+	out := make([]token, 0, len(toks)+4)
+	for _, t := range toks {
+		if t.kind != tokNumber || !strings.Contains(t.text, "..") {
+			out = append(out, t)
+			continue
+		}
+		i := strings.Index(t.text, "..")
+		lo, hi := t.text[:i], t.text[i+2:]
+		if lo != "" {
+			out = append(out, token{kind: tokNumber, text: lo, span: t.span})
+		}
+		out = append(out,
+			token{kind: tokDot, text: ".", span: t.span},
+			token{kind: tokDot, text: ".", span: t.span})
+		if hi != "" {
+			out = append(out, token{kind: tokNumber, text: hi, span: t.span})
+		}
+	}
+	return out
+}
+
+// isLambdaStart reports whether toks[i:] begins a lambda: `x => ...` or
+// `(x, y) => ...`.
+func isLambdaStart(toks []token, i int) bool {
+	if i < 0 || i >= len(toks) {
+		return false
+	}
+	if toks[i].kind == tokIdent {
+		return i+2 < len(toks) && toks[i+1].kind == tokEqual && toks[i+2].text == ">"
+	}
+	if toks[i].kind == tokLParen {
+		depth := 0
+		for j := i; j < len(toks); j++ {
+			switch toks[j].kind {
+			case tokLParen:
+				depth++
+			case tokRParen:
+				depth--
+				if depth == 0 {
+					return j+2 < len(toks) && toks[j+1].kind == tokEqual && toks[j+2].text == ">"
+				}
+			case tokEOF, tokNewline:
+				return false
+			}
+		}
+	}
+	return false
+}
+
+// isComprehensionStart reports whether toks[i:] begins `[for x in ...]`.
+func isComprehensionStart(toks []token, i int) bool {
+	if i+3 >= len(toks) || toks[i].kind != tokLBracket {
+		return false
+	}
+	if toks[i+1].kind != tokIdent || toks[i+1].text != "for" {
+		return false
+	}
+	if toks[i+2].kind != tokIdent {
+		return false
+	}
+	// [for x in ...] or [for k, v in ...]
+	if toks[i+3].kind == tokIdent && toks[i+3].text == "in" {
+		return true
+	}
+	return toks[i+3].kind == tokComma && i+5 < len(toks) &&
+		toks[i+4].kind == tokIdent &&
+		toks[i+5].kind == tokIdent && toks[i+5].text == "in"
 }
 
 type exprParser struct {
@@ -528,6 +1548,42 @@ type exprParser struct {
 	// functions, and operators skip their arithmetic/comparison. This lets
 	// CompileExpression detect syntax errors without any data.
 	checkOnly bool
+	// skip > 0 means the parser is walking an untaken short-circuit branch:
+	// grammar is consumed but nothing is evaluated, so errors, capability
+	// checks and host calls in that branch never fire.
+	skip  int
+	depth int
+	steps int
+	// noLambda suppresses lambda detection while parsing a comprehension
+	// iterable, where `xs => ...` is the comprehension arrow, not a lambda.
+	noLambda int
+}
+
+// inactive reports whether evaluation is suppressed (syntax check or an
+// untaken short-circuit branch).
+func (e *exprParser) inactive() bool {
+	return e.checkOnly || e.skip > 0
+}
+
+func (e *exprParser) enter() error {
+	e.depth++
+	e.steps++
+	if e.depth > e.opts.maxDepth() {
+		return fmt.Errorf("expression nesting depth exceeds limit %d", e.opts.maxDepth())
+	}
+	if e.steps > e.opts.maxSteps() {
+		return fmt.Errorf("expression step limit %d exceeded", e.opts.maxSteps())
+	}
+	return nil
+}
+
+// parseSkipped parses an expression for grammar only, without evaluating it.
+// Used for untaken &&/||/ternary/??/coalesce branches.
+func (e *exprParser) parseSkipped(minPrec int) error {
+	e.skip++
+	_, err := e.parseExpr(minPrec)
+	e.skip--
+	return err
 }
 
 // checkExprSyntax validates the grammar of a raw expression (or `match ...`
@@ -535,12 +1591,31 @@ type exprParser struct {
 // custom functions. It is what CompileExpression uses to catch typos like
 // `(a`, `a ==`, or `x y` at compile time instead of first evaluation.
 func checkExprSyntax(raw string) error {
+	return checkExprSyntaxDepth(raw, 0)
+}
+
+func checkExprSyntaxDepth(raw string, depth int) error {
+	if depth > defaultMaxExprDepth {
+		return fmt.Errorf("expression nesting depth exceeds limit %d", defaultMaxExprDepth)
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
 	if strings.HasPrefix(raw, "match ") || strings.HasPrefix(raw, "match(") {
-		return checkMatchSyntax(raw)
+		return checkMatchSyntaxDepth(raw, depth)
+	}
+	if isLetExpr(raw) {
+		bindings, body, err := splitLetExpr(raw)
+		if err != nil {
+			return err
+		}
+		for _, b := range bindings {
+			if err := checkExprSyntaxDepth(b.expr, depth+1); err != nil {
+				return err
+			}
+		}
+		return checkExprSyntaxDepth(body, depth+1)
 	}
 	toks, err := exprTokens(raw)
 	if err != nil {
@@ -550,43 +1625,205 @@ func checkExprSyntax(raw string) error {
 	return err
 }
 
-func checkMatchSyntax(raw string) error {
+type letBinding struct {
+	names       []string
+	destructure bool
+	expr        string
+}
+
+// isLetExpr reports whether raw is an expression-level let:
+// `let x = 5 in x * 2`, `let x = 5, y = x + 1 in y`, or
+// `let { host, port } = server in port`. The first top-level `in`
+// separates bindings from the body, so a binding that itself uses the
+// `in` operator must parenthesize it: `let ok = (a in b) in ok`.
+func isLetExpr(raw string) bool {
+	return strings.HasPrefix(raw, "let ") || strings.HasPrefix(raw, "let\t") || strings.HasPrefix(raw, "let{")
+}
+
+func splitLetExpr(raw string) ([]letBinding, string, error) {
+	toks, err := exprTokens(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	// Find the first top-level `in`.
+	depth := 0
+	inIdx := -1
+	for i, t := range toks {
+		switch t.kind {
+		case tokLParen, tokLBracket, tokLBrace:
+			depth++
+		case tokRParen, tokRBracket, tokRBrace:
+			depth--
+		case tokIdent:
+			if depth == 0 && t.text == "in" && i > 1 {
+				inIdx = i
+			}
+		}
+		if inIdx >= 0 {
+			break
+		}
+	}
+	if inIdx < 0 {
+		return nil, "", fmt.Errorf("let expression requires 'in': let name = value in body")
+	}
+	bodyStart := toks[inIdx].span.End.Offset
+	if bodyStart > len(raw) {
+		return nil, "", fmt.Errorf("invalid let expression")
+	}
+	body := strings.TrimSpace(raw[bodyStart:])
+	if body == "" {
+		return nil, "", fmt.Errorf("let expression requires a body after 'in'")
+	}
+	// Binding segment is between `let` and `in`; split on top-level commas
+	// that start another binding (ident or { ... } followed by '=').
+	seg := toks[1:inIdx]
+	var groups [][]token
+	depth = 0
+	start := 0
+	for i, t := range seg {
+		switch t.kind {
+		case tokLParen, tokLBracket, tokLBrace:
+			depth++
+		case tokRParen, tokRBracket, tokRBrace:
+			depth--
+		case tokComma:
+			if depth == 0 && i+2 < len(seg) && seg[i+1].kind == tokIdent && seg[i+2].kind == tokEqual {
+				groups = append(groups, seg[start:i])
+				start = i + 1
+			}
+		}
+	}
+	groups = append(groups, seg[start:])
+	var bindings []letBinding
+	for _, g := range groups {
+		// Skip newlines at group edges.
+		for len(g) > 0 && g[0].kind == tokNewline {
+			g = g[1:]
+		}
+		for len(g) > 0 && g[len(g)-1].kind == tokNewline {
+			g = g[:len(g)-1]
+		}
+		if len(g) < 3 {
+			return nil, "", fmt.Errorf("invalid let binding, expected: let name = value in body")
+		}
+		var b letBinding
+		eq := -1
+		if g[0].kind == tokLBrace {
+			b.destructure = true
+			for i, t := range g {
+				if t.kind == tokRBrace {
+					if i+1 < len(g) && g[i+1].kind == tokEqual {
+						eq = i + 1
+					}
+					break
+				}
+				if t.kind == tokIdent {
+					b.names = append(b.names, t.text)
+				}
+			}
+		} else if g[0].kind == tokIdent {
+			b.names = []string{g[0].text}
+			// Optional type annotation: let x int = 5 in x
+			for i := 1; i < len(g); i++ {
+				if g[i].kind == tokEqual {
+					eq = i
+					break
+				}
+			}
+		}
+		if eq < 0 || eq+1 >= len(g) || len(b.names) == 0 {
+			return nil, "", fmt.Errorf("invalid let binding, expected: let name = value in body")
+		}
+		exprStart := g[eq+1].span.Start.Offset
+		exprEnd := g[len(g)-1].span.End.Offset
+		if exprStart < 0 || exprEnd > len(raw) || exprStart >= exprEnd {
+			return nil, "", fmt.Errorf("invalid let binding value")
+		}
+		b.expr = strings.TrimSpace(raw[exprStart:exprEnd])
+		bindings = append(bindings, b)
+	}
+	return bindings, body, nil
+}
+
+func checkMatchSyntaxDepth(raw string, depth int) error {
 	prog, err := compileMatchProgram(raw)
 	if err != nil {
 		return err
 	}
-	if err := checkExprSyntax(prog.Subject); err != nil {
+	if err := checkExprSyntaxDepth(prog.Subject, depth+1); err != nil {
 		return err
 	}
 	for _, c := range prog.Cases {
 		if c.Guard != "" {
-			if err := checkExprSyntax(c.Guard); err != nil {
+			if err := checkExprSyntaxDepth(c.Guard, depth+1); err != nil {
 				return err
 			}
 		}
-		if err := checkExprSyntax(c.Result); err != nil {
+		if err := checkExprSyntaxDepth(c.Result, depth+1); err != nil {
 			return err
 		}
 	}
 	if prog.Default != "" {
-		return checkExprSyntax(prog.Default)
+		return checkExprSyntaxDepth(prog.Default, depth+1)
 	}
 	return nil
 }
 
 func evalProgramRaw(raw string, vars map[string]any, opts *EvalOptions) (any, error) {
+	return evalProgramRawDepth(raw, vars, opts, 0)
+}
+
+func evalProgramRawDepth(raw string, vars map[string]any, opts *EvalOptions, depth int) (any, error) {
+	if opts == nil {
+		opts = defaultEvalOptions()
+	}
+	if depth > opts.maxDepth() {
+		return nil, fmt.Errorf("expression nesting depth exceeds limit %d", opts.maxDepth())
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
 	}
 	if strings.HasPrefix(raw, "match ") || strings.HasPrefix(raw, "match(") {
-		return evalMatchRaw(raw, vars, opts)
+		return evalMatchRawDepth(raw, vars, opts, depth)
+	}
+	if isLetExpr(raw) {
+		bindings, body, err := splitLetExpr(raw)
+		if err != nil {
+			return nil, err
+		}
+		scope := make(map[string]any, len(vars)+len(bindings))
+		for k, v := range vars {
+			scope[k] = v
+		}
+		for _, b := range bindings {
+			v, err := evalProgramRawDepth(b.expr, scope, opts, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if b.destructure {
+				obj, ok := v.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("let destructuring requires an object value, got %T", v)
+				}
+				for _, name := range b.names {
+					field, ok := obj[name]
+					if !ok {
+						return nil, fmt.Errorf("let destructuring: object has no field %q", name)
+					}
+					scope[name] = field
+				}
+			} else {
+				scope[b.names[0]] = v
+			}
+		}
+		return evalProgramRawDepth(body, scope, opts, depth+1)
 	}
 	toks, err := exprTokens(raw)
 	if err != nil {
 		return nil, err
 	}
-	return (&exprParser{toks: toks, vars: vars, opts: opts}).parse()
+	return (&exprParser{toks: toks, vars: vars, opts: opts, depth: depth}).parse()
 }
 
 func (e *exprParser) parse() (any, error) {
@@ -601,6 +1838,10 @@ func (e *exprParser) parse() (any, error) {
 }
 
 func (e *exprParser) parseExpr(minPrec int) (any, error) {
+	if err := e.enter(); err != nil {
+		return nil, err
+	}
+	defer func() { e.depth-- }()
 	left, err := e.prefix()
 	if err != nil {
 		return nil, err
@@ -623,7 +1864,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				return nil, fmt.Errorf("expected ']'")
 			}
 			e.next()
-			if e.checkOnly {
+			if e.inactive() {
 				left = nil
 				continue
 			}
@@ -633,13 +1874,71 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 			}
 			continue
 		}
+		// Optional chaining: expr?.field is nil-safe part access.
+		if t.text == "?" && e.peekN(1).kind == tokDot {
+			if 8 < minPrec {
+				return left, nil
+			}
+			e.next()
+			e.next()
+			name := e.next()
+			if name.kind != tokIdent {
+				return nil, fmt.Errorf("expected field name after '?.'")
+			}
+			if e.inactive() {
+				left = nil
+			} else {
+				left = lookupPart(left, name.text)
+			}
+			continue
+		}
+		// Range: lo..hi (inclusive) / lo..<hi (exclusive).
+		if t.kind == tokDot && e.peekN(1).kind == tokDot {
+			if 4 < minPrec {
+				return left, nil
+			}
+			e.next()
+			e.next()
+			inclusive := true
+			if e.peek().text == "<" {
+				e.next()
+				inclusive = false
+			}
+			right, err := e.parseExpr(5)
+			if err != nil {
+				return nil, err
+			}
+			if e.inactive() {
+				left = nil
+				continue
+			}
+			left, err = makeRangeValues(left, right, inclusive)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// Plain part access after call/index/optional chain: expr.field.
+		if t.kind == tokDot && e.peekN(1).kind == tokIdent {
+			if 8 < minPrec {
+				return left, nil
+			}
+			e.next()
+			name := e.next()
+			if e.inactive() {
+				left = nil
+			} else {
+				left = lookupPart(left, name.text)
+			}
+			continue
+		}
 		low := strings.ToLower(t.text)
 		if low == "exists" || low == "empty" {
 			if 8 < minPrec {
 				return left, nil
 			}
 			e.next()
-			if e.checkOnly {
+			if e.inactive() {
 				left = nil
 			} else if low == "exists" {
 				left = left != nil
@@ -662,7 +1961,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 			switch nextLow {
 			case "null", "nil":
 				e.next()
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else if isNeg {
 					left = (left != nil)
@@ -672,7 +1971,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				continue
 			case "empty":
 				e.next()
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else if isNeg {
 					left = !isEmpty(left)
@@ -682,7 +1981,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				continue
 			case "true":
 				e.next()
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else if isNeg {
 					left = !truthy(left)
@@ -692,7 +1991,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				continue
 			case "false":
 				e.next()
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else if isNeg {
 					left = truthy(left)
@@ -705,7 +2004,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else if isNeg {
 					left = !equalLoose(left, right)
@@ -749,8 +2048,12 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 					if err != nil {
 						return nil, err
 					}
+					right, err = e.maybeRange(right)
+					if err != nil {
+						return nil, err
+					}
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					v, err := evalOp("not_in", left, right)
@@ -778,7 +2081,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					cl, okl := compare(left, lo)
@@ -796,7 +2099,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_like", left, right)
@@ -815,7 +2118,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_ilike", left, right)
@@ -834,7 +2137,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_matches", left, right)
@@ -853,7 +2156,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_contains", left, right)
@@ -872,7 +2175,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_has_any", left, right)
@@ -891,7 +2194,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_has_all", left, right)
@@ -910,7 +2213,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_starts_with", left, right)
@@ -929,7 +2232,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("not_ends_with", left, right)
@@ -948,7 +2251,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left, err = evalOp("!=", left, right)
@@ -963,7 +2266,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				}
 				e.next()
 				e.next()
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left = (left == nil)
@@ -975,7 +2278,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				}
 				e.next()
 				e.next()
-				if e.checkOnly {
+				if e.inactive() {
 					left = nil
 				} else {
 					left = !isEmpty(left)
@@ -1000,7 +2303,7 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if e.checkOnly {
+			if e.inactive() {
 				left = nil
 				continue
 			}
@@ -1039,8 +2342,12 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 				if err != nil {
 					return nil, err
 				}
+				right, err = e.maybeRange(right)
+				if err != nil {
+					return nil, err
+				}
 			}
-			if e.checkOnly {
+			if e.inactive() {
 				left = nil
 			} else {
 				v, err := evalOp("in", left, right)
@@ -1051,26 +2358,78 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 			}
 			continue
 		}
-		if t.text == "?" {
+		// Pipe: expr |> fn(args...) is fn(expr, args...).
+		if t.text == "|" && e.peekN(1).text == ">" {
 			if 1 < minPrec {
 				return left, nil
 			}
 			e.next()
-			thenVal, err := e.parseExpr(0)
+			e.next()
+			v, err := e.parsePipeTarget(left)
 			if err != nil {
+				return nil, err
+			}
+			left = v
+			continue
+		}
+		// Null coalescing: expr ?? fallback evaluates fallback only when
+		// expr is nil. (Unlike coalesce(), empty values are kept.)
+		if t.text == "?" && e.peekN(1).text == "?" {
+			if 1 < minPrec {
+				return left, nil
+			}
+			e.next()
+			e.next()
+			if !e.inactive() && left != nil {
+				if err := e.parseSkipped(2); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			right, err := e.parseExpr(2)
+			if err != nil {
+				return nil, err
+			}
+			if e.inactive() {
+				left = nil
+			} else {
+				left = right
+			}
+			continue
+		}
+		if t.text == "?" {
+			if 1 < minPrec {
+				return left, nil
+			}
+			cond := !e.inactive() && truthy(left)
+			e.next()
+			var thenVal any
+			if e.inactive() || cond {
+				v, err := e.parseExpr(0)
+				if err != nil {
+					return nil, err
+				}
+				thenVal = v
+			} else if err := e.parseSkipped(0); err != nil {
 				return nil, err
 			}
 			if e.peek().text != ":" {
 				return nil, fmt.Errorf("expected ':' in ternary expression")
 			}
 			e.next()
-			elseVal, err := e.parseExpr(1)
-			if err != nil {
+			var elseVal any
+			if e.inactive() || !cond {
+				v, err := e.parseExpr(1)
+				if err != nil {
+					return nil, err
+				}
+				elseVal = v
+			} else if err := e.parseSkipped(1); err != nil {
 				return nil, err
 			}
-			if e.checkOnly {
+			if e.inactive() {
 				left = nil
-			} else if truthy(left) {
+			} else if cond {
 				left = thenVal
 			} else {
 				left = elseVal
@@ -1086,11 +2445,25 @@ func (e *exprParser) parseExpr(minPrec int) (any, error) {
 			return left, nil
 		}
 		e.next()
+		if !e.inactive() && (op == "and" || op == "&&") && !truthy(left) {
+			if err := e.parseSkipped(prec + 1); err != nil {
+				return nil, err
+			}
+			left = false
+			continue
+		}
+		if !e.inactive() && (op == "or" || op == "||") && truthy(left) {
+			if err := e.parseSkipped(prec + 1); err != nil {
+				return nil, err
+			}
+			left = true
+			continue
+		}
 		right, err := e.parseExpr(prec + 1)
 		if err != nil {
 			return nil, err
 		}
-		if e.checkOnly {
+		if e.inactive() {
 			left = nil
 			continue
 		}
@@ -1115,7 +2488,7 @@ func (e *exprParser) prefix() (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if e.checkOnly {
+			if e.inactive() {
 				return nil, nil
 			}
 			return !truthy(v), nil
@@ -1124,7 +2497,7 @@ func (e *exprParser) prefix() (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if e.checkOnly {
+			if e.inactive() {
 				return nil, nil
 			}
 			f, ok := num(v)
@@ -1135,6 +2508,9 @@ func (e *exprParser) prefix() (any, error) {
 		}
 		return nil, fmt.Errorf("unexpected expression token %q", t.text)
 	case tokLParen:
+		if e.noLambda == 0 && isLambdaStart(e.toks, e.pos-1) {
+			return e.parseLambda(t)
+		}
 		if e.peek().kind == tokRParen {
 			e.next()
 			return []any{}, nil
@@ -1160,7 +2536,7 @@ func (e *exprParser) prefix() (any, error) {
 				return nil, fmt.Errorf("expected ')'")
 			}
 			e.next()
-			if e.checkOnly {
+			if e.inactive() {
 				return nil, nil
 			}
 			return items, nil
@@ -1171,6 +2547,9 @@ func (e *exprParser) prefix() (any, error) {
 		e.next()
 		return v, nil
 	case tokLBracket:
+		if isComprehensionStart(e.toks, e.pos-1) {
+			return e.parseComprehension()
+		}
 		var out []any
 		for e.peek().kind != tokRBracket && e.peek().kind != tokEOF {
 			v, err := e.parseExpr(0)
@@ -1188,6 +2567,9 @@ func (e *exprParser) prefix() (any, error) {
 		e.next()
 		return out, nil
 	case tokIdent:
+		if e.noLambda == 0 && isLambdaStart(e.toks, e.pos-1) {
+			return e.parseLambda(t)
+		}
 		if strings.EqualFold(t.text, "true") && e.peek().kind != tokDot {
 			return true, nil
 		}
@@ -1202,7 +2584,7 @@ func (e *exprParser) prefix() (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if e.checkOnly {
+			if e.inactive() {
 				return nil, nil
 			}
 			return !truthy(v), nil
@@ -1214,7 +2596,7 @@ func (e *exprParser) prefix() (any, error) {
 			return OptionalValue{Present: false}, nil
 		}
 		if e.isTimeNow(t) {
-			if e.checkOnly {
+			if e.inactive() {
 				return nil, nil
 			}
 			if !e.opts.AllowTime {
@@ -1229,8 +2611,8 @@ func (e *exprParser) prefix() (any, error) {
 		if e.peek().kind == tokLParen {
 			return e.call(t.text)
 		}
-		if e.checkOnly {
-			for e.peek().kind == tokDot {
+		if e.inactive() {
+			for e.peek().kind == tokDot && e.peekN(1).kind == tokIdent {
 				e.next()
 				e.next()
 			}
@@ -1244,8 +2626,43 @@ func (e *exprParser) prefix() (any, error) {
 
 func (e *exprParser) call(name string) (any, error) {
 	e.next()
+	if name == "coalesce" && !e.inactive() {
+		// Short-circuit: arguments after the first present value are parsed
+		// for grammar only and never evaluated.
+		var result any
+		found := false
+		for e.peek().kind != tokRParen && e.peek().kind != tokEOF {
+			if found {
+				if err := e.parseSkipped(0); err != nil {
+					return nil, err
+				}
+			} else {
+				v, err := e.parseExpr(0)
+				if err != nil {
+					return nil, err
+				}
+				if v != nil && !isEmpty(v) {
+					result, found = v, true
+				}
+			}
+			if e.peek().kind == tokComma {
+				e.next()
+			}
+		}
+		if e.peek().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after call arguments")
+		}
+		e.next()
+		return result, nil
+	}
 	var args []any
 	for e.peek().kind != tokRParen && e.peek().kind != tokEOF {
+		if e.peek().kind == tokIdent && e.peek().text == "default" &&
+			e.peekN(1).kind != tokComma && e.peekN(1).kind != tokRParen &&
+			e.peekN(1).kind != tokOperator && e.peekN(1).kind != tokDot {
+			// Named default argument: env.string("APP_ENV", default "dev")
+			e.next()
+		}
 		v, err := e.parseExpr(0)
 		if err != nil {
 			return nil, err
@@ -1259,13 +2676,357 @@ func (e *exprParser) call(name string) (any, error) {
 		return nil, fmt.Errorf("expected ')' after call arguments")
 	}
 	e.next()
-	if e.checkOnly {
-		if e.opts != nil && e.opts.StrictFunctions && !isKnownFunctionName(name, e.opts) {
+	if e.inactive() {
+		if e.checkOnly && e.opts != nil && e.opts.StrictFunctions && !isKnownFunctionName(name, e.opts) {
 			return nil, fmt.Errorf("unknown function %q", name)
 		}
 		return nil, nil
 	}
 	return evalCall(name, args, e.opts)
+}
+
+// maybeRange completes a range operand after IN/NOT IN, so `x in 1..5`
+// works without parentheses. right is the already-parsed lower bound.
+func (e *exprParser) maybeRange(right any) (any, error) {
+	if e.peek().kind != tokDot || e.peekN(1).kind != tokDot {
+		return right, nil
+	}
+	e.next()
+	e.next()
+	inclusive := true
+	if e.peek().text == "<" {
+		e.next()
+		inclusive = false
+	}
+	hi, err := e.parseExpr(5)
+	if err != nil {
+		return nil, err
+	}
+	if e.inactive() {
+		return nil, nil
+	}
+	return makeRangeValues(right, hi, inclusive)
+}
+
+// parsePipeTarget parses `fn(args...)` or bare `fn` after |> and calls it
+// with left as the first argument.
+func (e *exprParser) parsePipeTarget(left any) (any, error) {
+	nameTok := e.next()
+	if nameTok.kind != tokIdent {
+		return nil, fmt.Errorf("pipe target must be a function name")
+	}
+	name := nameTok.text
+	for e.peek().kind == tokDot && e.peekN(1).kind == tokIdent {
+		e.next()
+		name += "." + e.next().text
+	}
+	if e.peek().kind != tokLParen {
+		if e.inactive() {
+			return nil, nil
+		}
+		return evalCall(name, []any{left}, e.opts)
+	}
+	e.next()
+	if name == "coalesce" && !e.inactive() {
+		result := left
+		found := left != nil && !isEmpty(left)
+		for e.peek().kind != tokRParen && e.peek().kind != tokEOF {
+			if found {
+				if err := e.parseSkipped(0); err != nil {
+					return nil, err
+				}
+			} else {
+				v, err := e.parseExpr(0)
+				if err != nil {
+					return nil, err
+				}
+				if v != nil && !isEmpty(v) {
+					result, found = v, true
+				}
+			}
+			if e.peek().kind == tokComma {
+				e.next()
+			}
+		}
+		if e.peek().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after pipe call")
+		}
+		e.next()
+		if !found {
+			return nil, nil
+		}
+		return result, nil
+	}
+	args := []any{left}
+	for e.peek().kind != tokRParen && e.peek().kind != tokEOF {
+		v, err := e.parseExpr(0)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, v)
+		if e.peek().kind == tokComma {
+			e.next()
+		}
+	}
+	if e.peek().kind != tokRParen {
+		return nil, fmt.Errorf("expected ')' after pipe call")
+	}
+	e.next()
+	if e.inactive() {
+		return nil, nil
+	}
+	return evalCall(name, args, e.opts)
+}
+
+// exprLambda is a first-class lambda value: `x => expr` or `(x, y) => expr`.
+// The body is kept as tokens and re-parsed per invocation with the captured
+// variables plus the parameters bound. Lambdas are consumed by the
+// filter/map/sort_by/find/any/all/count/reduce builtins.
+type exprLambda struct {
+	params []string
+	body   []token // terminated by tokEOF
+	vars   map[string]any
+	opts   *EvalOptions
+	depth  int
+}
+
+func (l *exprLambda) call(args []any) (any, error) {
+	if len(args) != len(l.params) {
+		return nil, fmt.Errorf("lambda expects %d argument(s), got %d", len(l.params), len(args))
+	}
+	vars := make(map[string]any, len(l.vars)+len(l.params))
+	for k, v := range l.vars {
+		vars[k] = v
+	}
+	for i, name := range l.params {
+		vars[name] = args[i]
+	}
+	return (&exprParser{toks: l.body, vars: vars, opts: l.opts, depth: l.depth}).parse()
+}
+
+// scanExprExtent returns the index of the first token at or after start that
+// ends an expression at bracket depth zero: a comma, a closing bracket, a
+// newline, or EOF.
+func scanExprExtent(toks []token, start int) int {
+	depth := 0
+	for i := start; i < len(toks); i++ {
+		switch toks[i].kind {
+		case tokLParen, tokLBracket, tokLBrace:
+			depth++
+		case tokRParen, tokRBracket, tokRBrace:
+			if depth == 0 {
+				return i
+			}
+			depth--
+		case tokComma, tokNewline, tokEOF:
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(toks)
+}
+
+func (e *exprParser) checkTokenSyntax(toks []token) error {
+	if len(toks) == 0 {
+		return fmt.Errorf("empty expression")
+	}
+	body := make([]token, 0, len(toks)+1)
+	body = append(body, toks...)
+	body = append(body, token{kind: tokEOF})
+	_, err := (&exprParser{toks: body, opts: e.opts, checkOnly: true, depth: e.depth}).parse()
+	return err
+}
+
+func (e *exprParser) evalTokens(toks []token, vars map[string]any) (any, error) {
+	body := make([]token, 0, len(toks)+1)
+	body = append(body, toks...)
+	body = append(body, token{kind: tokEOF})
+	p := &exprParser{toks: body, vars: vars, opts: e.opts, depth: e.depth + 1, steps: e.steps}
+	v, err := p.parse()
+	e.steps = p.steps
+	return v, err
+}
+
+// parseLambda parses a lambda whose first token (parameter or '(') has
+// already been consumed by prefix.
+func (e *exprParser) parseLambda(first token) (any, error) {
+	var params []string
+	if first.kind == tokIdent {
+		params = []string{first.text}
+	} else {
+		for e.peek().kind != tokRParen && e.peek().kind != tokEOF {
+			param := e.next()
+			if param.kind != tokIdent {
+				return nil, fmt.Errorf("lambda parameter must be a name")
+			}
+			params = append(params, param.text)
+			if e.peek().kind == tokComma {
+				e.next()
+			}
+		}
+		if e.peek().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after lambda parameters")
+		}
+		e.next()
+	}
+	if e.peek().kind != tokEqual || e.peekN(1).text != ">" {
+		return nil, fmt.Errorf("expected '=>' in lambda")
+	}
+	e.next()
+	e.next()
+	end := scanExprExtent(e.toks, e.pos)
+	body := e.toks[e.pos:end]
+	e.pos = end
+	if err := e.checkTokenSyntax(body); err != nil {
+		return nil, err
+	}
+	full := make([]token, 0, len(body)+1)
+	full = append(full, body...)
+	full = append(full, token{kind: tokEOF})
+	return &exprLambda{params: params, body: full, vars: e.vars, opts: e.opts, depth: e.depth + 1}, nil
+}
+
+// parseComprehension parses `[for x in xs if cond => expr]` (the '[' has
+// been consumed) and `[for k, v in map => expr]`.
+func (e *exprParser) parseComprehension() (any, error) {
+	e.next() // for
+	var1 := e.next()
+	if var1.kind != tokIdent {
+		return nil, fmt.Errorf("comprehension variable must be a name")
+	}
+	var2 := ""
+	if e.peek().kind == tokComma {
+		e.next()
+		second := e.next()
+		if second.kind != tokIdent {
+			return nil, fmt.Errorf("comprehension variable must be a name")
+		}
+		var2 = second.text
+	}
+	if e.peek().kind != tokIdent || e.peek().text != "in" {
+		return nil, fmt.Errorf("expected 'in' in comprehension")
+	}
+	e.next()
+	e.noLambda++
+	iterable, err := e.parseExpr(0)
+	e.noLambda--
+	if err != nil {
+		return nil, err
+	}
+	var cond []token
+	if e.peek().kind == tokIdent && e.peek().text == "if" {
+		e.next()
+		arrow := scanForArrow(e.toks, e.pos)
+		if arrow < 0 {
+			return nil, fmt.Errorf("expected '=>' in comprehension")
+		}
+		cond = e.toks[e.pos:arrow]
+		e.pos = arrow
+		if err := e.checkTokenSyntax(cond); err != nil {
+			return nil, err
+		}
+	}
+	if e.peek().kind != tokEqual || e.peekN(1).text != ">" {
+		return nil, fmt.Errorf("expected '=>' in comprehension")
+	}
+	e.next()
+	e.next()
+	end := scanExprExtent(e.toks, e.pos)
+	value := e.toks[e.pos:end]
+	e.pos = end
+	if err := e.checkTokenSyntax(value); err != nil {
+		return nil, err
+	}
+	if e.peek().kind != tokRBracket {
+		return nil, fmt.Errorf("expected ']' after comprehension")
+	}
+	e.next()
+	if e.inactive() {
+		return nil, nil
+	}
+	type pair struct{ k, v any }
+	var items []pair
+	if var2 != "" {
+		m, ok := mapValue(iterable)
+		if !ok {
+			return nil, fmt.Errorf("two-variable comprehension requires a map")
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			items = append(items, pair{k, m[k]})
+		}
+	} else {
+		xs, ok := sliceValues(iterable)
+		if !ok {
+			return nil, fmt.Errorf("comprehension requires a list")
+		}
+		for _, x := range xs {
+			items = append(items, pair{nil, x})
+		}
+	}
+	if len(items) > maxExprListItems {
+		return nil, fmt.Errorf("comprehension input exceeds %d items", maxExprListItems)
+	}
+	out := []any{}
+	for _, item := range items {
+		e.steps++
+		if e.steps > e.opts.maxSteps() {
+			return nil, fmt.Errorf("expression step limit %d exceeded", e.opts.maxSteps())
+		}
+		vars := make(map[string]any, len(e.vars)+2)
+		for k, v := range e.vars {
+			vars[k] = v
+		}
+		if var2 != "" {
+			vars[var1.text] = item.k
+			vars[var2] = item.v
+		} else {
+			vars[var1.text] = item.v
+		}
+		if cond != nil {
+			ok, err := e.evalTokens(cond, vars)
+			if err != nil {
+				return nil, err
+			}
+			if !truthy(ok) {
+				continue
+			}
+		}
+		v, err := e.evalTokens(value, vars)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// scanForArrow finds the depth-zero `=>` at or after start, or -1.
+func scanForArrow(toks []token, start int) int {
+	depth := 0
+	for i := start; i < len(toks); i++ {
+		switch toks[i].kind {
+		case tokLParen, tokLBracket, tokLBrace:
+			depth++
+		case tokRParen, tokRBracket, tokRBrace:
+			if depth == 0 {
+				return -1
+			}
+			depth--
+		case tokEqual:
+			if depth == 0 && i+1 < len(toks) && toks[i+1].text == ">" {
+				return i
+			}
+		case tokEOF, tokNewline:
+			return -1
+		}
+	}
+	return -1
 }
 
 func infixPrecedence(op string) (int, bool) {
@@ -1325,6 +3086,8 @@ var builtinCallNames = map[string]bool{
 	"base64": true, "sha256": true,
 	"like": true, "ilike": true, "between": true, "not_between": true,
 	"in": true, "not_in": true,
+	"filter": true, "map": true, "sort_by": true, "find": true,
+	"any": true, "all": true, "count": true, "reduce": true,
 }
 
 // isKnownFunctionName reports whether name is callable without error: either
@@ -1447,7 +3210,11 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		if count < 0 {
 			return nil, fmt.Errorf("repeat count must be non-negative")
 		}
-		return strings.Repeat(fmt.Sprint(args[0]), count), nil
+		text := fmt.Sprint(args[0])
+		if len(text) > 0 && count > maxExprStringBytes/len(text) {
+			return nil, fmt.Errorf("repeat output exceeds %d bytes", maxExprStringBytes)
+		}
+		return strings.Repeat(text, count), nil
 	case "pad_left", "pad_right":
 		if len(args) != 2 && len(args) != 3 {
 			return nil, fmt.Errorf("%s requires 2 or 3 arguments", name)
@@ -1455,6 +3222,9 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		width, ok := intScalarValue(args[1])
 		if !ok {
 			return nil, fmt.Errorf("%s width must be an integer", name)
+		}
+		if width > maxExprStringBytes {
+			return nil, fmt.Errorf("%s width exceeds %d", name, maxExprStringBytes)
 		}
 		pad := " "
 		if len(args) == 3 {
@@ -1974,21 +3744,12 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		if len(args) != 1 {
 			return nil, fmt.Errorf("regex requires 1 argument")
 		}
-		pattern := fmt.Sprint(args[0])
-		if cached, ok := regexCache.Load(pattern); ok {
-			return cached.(*regexp.Regexp), nil
-		}
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, err
-		}
-		regexCache.Store(pattern, re)
-		return re, nil
+		return compileRegexCached(fmt.Sprint(args[0]))
 	case "regex_match":
 		if len(args) != 2 {
 			return nil, fmt.Errorf("regex_match requires 2 arguments")
 		}
-		re, err := regexp.Compile(fmt.Sprint(args[1]))
+		re, err := compileRegexCached(fmt.Sprint(args[1]))
 		if err != nil {
 			return nil, err
 		}
@@ -1997,7 +3758,7 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		if len(args) != 3 {
 			return nil, fmt.Errorf("regex_replace requires 3 arguments")
 		}
-		re, err := regexp.Compile(fmt.Sprint(args[1]))
+		re, err := compileRegexCached(fmt.Sprint(args[1]))
 		if err != nil {
 			return nil, err
 		}
@@ -2095,8 +3856,14 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%s requires 0 arguments", name)
 		}
+		if !randomAllowed(opts) {
+			return nil, fmt.Errorf("%s requires random capability", name)
+		}
 		return randomUUID()
 	case "unique_id", "uid":
+		if !randomAllowed(opts) {
+			return nil, fmt.Errorf("%s requires random capability", name)
+		}
 		prefix := "id"
 		if len(args) > 0 && fmt.Sprint(args[0]) != "" {
 			prefix = fmt.Sprint(args[0])
@@ -2145,6 +3912,8 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		}
 		sum := sha256.Sum256([]byte(fmt.Sprint(args[0])))
 		return hex.EncodeToString(sum[:]), nil
+	case "filter", "map", "find", "any", "all", "count", "sort_by", "reduce":
+		return evalLambdaBuiltin(name, args)
 	default:
 		if opts.StrictFunctions {
 			return nil, fmt.Errorf("unknown function %q", name)
@@ -2154,6 +3923,162 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		}
 		return map[string]any{"$call": name, "args": args}, nil
 	}
+}
+
+// evalLambdaBuiltin implements filter/map/sort_by/find/any/all/count/reduce
+// over a list and an exprLambda. Iteration is capped like comprehensions.
+func evalLambdaBuiltin(name string, args []any) (any, error) {
+	if name == "reduce" {
+		if len(args) != 2 && len(args) != 3 {
+			return nil, fmt.Errorf("reduce requires a list, a lambda and an optional initial value")
+		}
+	} else if name == "sort_by" {
+		if len(args) != 2 && len(args) != 3 {
+			return nil, fmt.Errorf("sort_by requires a list, a lambda and an optional descending flag")
+		}
+	} else if len(args) != 2 {
+		return nil, fmt.Errorf("%s requires a list and a lambda", name)
+	}
+	xs, ok := sliceValues(args[0])
+	if !ok {
+		return nil, fmt.Errorf("%s requires a list", name)
+	}
+	if len(xs) > maxExprListItems {
+		return nil, fmt.Errorf("%s input exceeds %d items", name, maxExprListItems)
+	}
+	lambda, ok := args[1].(*exprLambda)
+	if !ok {
+		return nil, fmt.Errorf("%s requires a lambda argument, e.g. %s(xs, x => x > 0)", name, name)
+	}
+	switch name {
+	case "filter":
+		out := []any{}
+		for _, x := range xs {
+			keep, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			if truthy(keep) {
+				out = append(out, x)
+			}
+		}
+		return out, nil
+	case "map":
+		out := make([]any, 0, len(xs))
+		for _, x := range xs {
+			v, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case "find":
+		for _, x := range xs {
+			match, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			if truthy(match) {
+				return x, nil
+			}
+		}
+		return nil, nil
+	case "any":
+		for _, x := range xs {
+			match, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			if truthy(match) {
+				return true, nil
+			}
+		}
+		return false, nil
+	case "all":
+		for _, x := range xs {
+			match, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			if !truthy(match) {
+				return false, nil
+			}
+		}
+		return true, nil
+	case "count":
+		n := 0
+		for _, x := range xs {
+			match, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			if truthy(match) {
+				n++
+			}
+		}
+		return n, nil
+	case "sort_by":
+		descending := false
+		if len(args) == 3 {
+			switch v := args[2].(type) {
+			case bool:
+				descending = v
+			case string:
+				descending = v == "desc" || v == "descending"
+			default:
+				return nil, fmt.Errorf("sort_by descending flag must be a bool or %q", "desc")
+			}
+		}
+		type keyed struct {
+			key any
+			val any
+		}
+		items := make([]keyed, 0, len(xs))
+		for _, x := range xs {
+			key, err := lambda.call([]any{x})
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, keyed{key, x})
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			c, ok := compare(items[i].key, items[j].key)
+			if !ok {
+				c = strings.Compare(fmt.Sprint(items[i].key), fmt.Sprint(items[j].key))
+			}
+			if descending {
+				return c > 0
+			}
+			return c < 0
+		})
+		out := make([]any, 0, len(items))
+		for _, item := range items {
+			out = append(out, item.val)
+		}
+		return out, nil
+	case "reduce":
+		var acc any
+		start := 0
+		if len(args) == 3 {
+			acc = args[2]
+		} else {
+			if len(xs) == 0 {
+				return nil, fmt.Errorf("reduce of empty list requires an initial value")
+			}
+			acc = xs[0]
+			start = 1
+		}
+		for _, x := range xs[start:] {
+			v, err := lambda.call([]any{acc, x})
+			if err != nil {
+				return nil, err
+			}
+			acc = v
+		}
+		return acc, nil
+	}
+	return nil, fmt.Errorf("unknown function %q", name)
 }
 
 func evalOp(op string, a, b any) (any, error) {
@@ -2286,17 +4211,9 @@ func evalOp(op string, a, b any) (any, error) {
 			patternBindPool.Put(binds)
 			return matched, nil
 		}
-		patternStr := fmt.Sprint(b)
-		var re *regexp.Regexp
-		if cached, ok := regexCache.Load("re:" + patternStr); ok {
-			re = cached.(*regexp.Regexp)
-		} else {
-			var err error
-			re, err = regexp.Compile(patternStr)
-			if err != nil {
-				return false, err
-			}
-			regexCache.Store("re:"+patternStr, re)
+		re, err := compileRegexCached(fmt.Sprint(b))
+		if err != nil {
+			return false, err
 		}
 		return re.MatchString(fmt.Sprint(a)), nil
 	case "not_matches":
@@ -2322,13 +4239,13 @@ func evalOp(op string, a, b any) (any, error) {
 	}
 }
 
-func evalMatchRaw(raw string, vars map[string]any, opts *EvalOptions) (any, error) {
+func evalMatchRawDepth(raw string, vars map[string]any, opts *EvalOptions, depth int) (any, error) {
 	raw = strings.TrimSpace(raw)
 	prog, err := compileMatchProgram(raw)
 	if err != nil {
 		return nil, err
 	}
-	return prog.eval(vars, opts)
+	return prog.evalDepth(vars, opts, depth)
 }
 
 type matchCaseProgram struct {
@@ -2345,15 +4262,14 @@ type matchProgram struct {
 }
 
 func compileMatchProgram(raw string) (*matchProgram, error) {
-	if cached, ok := matchProgramCache.Load(raw); ok {
-		return cached.(*matchProgram), nil
+	if cached, ok := matchProgramCache.get(raw); ok {
+		return cached, nil
 	}
 	prog, err := parseMatchProgram(raw)
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := matchProgramCache.LoadOrStore(raw, prog)
-	return actual.(*matchProgram), nil
+	return matchProgramCache.put(raw, prog), nil
 }
 
 func parseMatchProgram(raw string) (*matchProgram, error) {
@@ -2409,8 +4325,8 @@ func parseMatchCallProgram(raw string) (*matchProgram, error) {
 	return prog, nil
 }
 
-func (p *matchProgram) eval(vars map[string]any, opts *EvalOptions) (any, error) {
-	subject, err := evalProgramRaw(p.Subject, vars, opts)
+func (p *matchProgram) evalDepth(vars map[string]any, opts *EvalOptions, depth int) (any, error) {
+	subject, err := evalProgramRawDepth(p.Subject, vars, opts, depth+1)
 	if err != nil {
 		return nil, err
 	}
@@ -2426,7 +4342,7 @@ func (p *matchProgram) eval(vars map[string]any, opts *EvalOptions) (any, error)
 			ok, handled, err := evalSimpleExprBoolOverlay(c.Guard, vars, binds)
 			if !handled {
 				caseVars = mergeVars(vars, binds)
-				v, evalErr := evalProgramRaw(c.Guard, caseVars, opts)
+				v, evalErr := evalProgramRawDepth(c.Guard, caseVars, opts, depth+1)
 				err = evalErr
 				ok = truthy(v)
 			}
@@ -2440,10 +4356,10 @@ func (p *matchProgram) eval(vars map[string]any, opts *EvalOptions) (any, error)
 		if len(binds) > 0 && resultMayUseBindings(c.Result, binds) {
 			caseVars = mergeVars(vars, binds)
 		}
-		return evalProgramRaw(c.Result, caseVars, opts)
+		return evalProgramRawDepth(c.Result, caseVars, opts, depth+1)
 	}
 	if p.Default != "" {
-		return evalProgramRaw(p.Default, vars, opts)
+		return evalProgramRawDepth(p.Default, vars, opts, depth+1)
 	}
 	return nil, nil
 }
@@ -2757,6 +4673,13 @@ type patternNode struct {
 }
 
 func compilePatternNode(pattern string) *patternNode {
+	return compilePatternNodeDepth(pattern, 0)
+}
+
+func compilePatternNodeDepth(pattern string, depth int) *patternNode {
+	if depth > maxPatternDepth {
+		return &patternNode{Kind: patternInvalid}
+	}
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		return &patternNode{Kind: patternInvalid}
@@ -2765,17 +4688,17 @@ func compilePatternNode(pattern string) *patternNode {
 	if len(alts) > 1 {
 		node := &patternNode{Kind: patternAlt, Children: make([]*patternNode, 0, len(alts))}
 		for _, alt := range alts {
-			node.Children = append(node.Children, compilePatternNode(alt))
+			node.Children = append(node.Children, compilePatternNodeDepth(alt, depth+1))
 		}
 		return node
 	}
 	if strings.HasPrefix(pattern, "not ") {
-		return &patternNode{Kind: patternNot, Child: compilePatternNode(pattern[len("not "):])}
+		return &patternNode{Kind: patternNot, Child: compilePatternNodeDepth(pattern[len("not "):], depth+1)}
 	}
 	if parts := splitTopLevelWord(pattern, "as"); len(parts) == 2 {
 		name := strings.TrimSpace(parts[1])
 		if isBindName(name) && name != "_" {
-			return &patternNode{Kind: patternAlias, Name: name, Child: compilePatternNode(parts[0])}
+			return &patternNode{Kind: patternAlias, Name: name, Child: compilePatternNodeDepth(parts[0], depth+1)}
 		}
 		return &patternNode{Kind: patternInvalid}
 	}
@@ -2792,14 +4715,14 @@ func compilePatternNode(pattern string) *patternNode {
 		return &patternNode{Kind: patternMissing}
 	}
 	if strings.HasPrefix(pattern, "SOME(") && strings.HasSuffix(pattern, ")") {
-		return &patternNode{Kind: patternSome, Child: compilePatternNode(pattern[len("SOME(") : len(pattern)-1])}
+		return &patternNode{Kind: patternSome, Child: compilePatternNodeDepth(pattern[len("SOME("):len(pattern)-1], depth+1)}
 	}
 	if (strings.HasPrefix(pattern, "ANY(") || strings.HasPrefix(pattern, "EXISTS(")) && strings.HasSuffix(pattern, ")") {
 		open := strings.IndexByte(pattern, '(')
-		return &patternNode{Kind: patternAnyCollection, Child: compilePatternNode(pattern[open+1 : len(pattern)-1])}
+		return &patternNode{Kind: patternAnyCollection, Child: compilePatternNodeDepth(pattern[open+1:len(pattern)-1], depth+1)}
 	}
 	if strings.HasPrefix(pattern, "ALL(") && strings.HasSuffix(pattern, ")") {
-		return &patternNode{Kind: patternAllCollection, Child: compilePatternNode(pattern[len("ALL(") : len(pattern)-1])}
+		return &patternNode{Kind: patternAllCollection, Child: compilePatternNodeDepth(pattern[len("ALL("):len(pattern)-1], depth+1)}
 	}
 	if strings.HasPrefix(pattern, "{") && strings.HasSuffix(pattern, "}") {
 		node := &patternNode{Kind: patternObject}
@@ -2819,7 +4742,7 @@ func compilePatternNode(pattern string) *patternNode {
 			if len(parts) < 2 {
 				return &patternNode{Kind: patternInvalid}
 			}
-			node.Fields = append(node.Fields, patternField{Key: unquotePatternKey(parts[0]), Node: compilePatternNode(strings.Join(parts[1:], ":"))})
+			node.Fields = append(node.Fields, patternField{Key: unquotePatternKey(parts[0]), Node: compilePatternNodeDepth(strings.Join(parts[1:], ":"), depth+1)})
 		}
 		return node
 	}
@@ -2837,7 +4760,7 @@ func compilePatternNode(pattern string) *patternNode {
 				}
 				continue
 			}
-			node.Children = append(node.Children, compilePatternNode(item))
+			node.Children = append(node.Children, compilePatternNodeDepth(item, depth+1))
 		}
 		return node
 	}
@@ -2856,7 +4779,7 @@ func compilePatternNode(pattern string) *patternNode {
 		node := &patternNode{Kind: patternTypeCtor, Name: name}
 		for _, part := range splitTopLevel(inner, ',') {
 			if part = strings.TrimSpace(part); part != "" {
-				node.Children = append(node.Children, compilePatternNode(part))
+				node.Children = append(node.Children, compilePatternNodeDepth(part, depth+1))
 			}
 		}
 		return node
@@ -2865,6 +4788,13 @@ func compilePatternNode(pattern string) *patternNode {
 }
 
 func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
+	return matchPatternCompiledDepth(v, node, binds, 0)
+}
+
+func matchPatternCompiledDepth(v any, node *patternNode, binds map[string]any, depth int) bool {
+	if depth > maxPatternDepth {
+		return false
+	}
 	if node == nil {
 		return false
 	}
@@ -2883,14 +4813,14 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 		return ok
 	case patternSome:
 		opt, ok := v.(OptionalValue)
-		return ok && opt.Present && matchPatternCompiled(opt.Value, node.Child, binds)
+		return ok && opt.Present && matchPatternCompiledDepth(opt.Value, node.Child, binds, depth+1)
 	case patternAnyCollection:
 		xs, ok := sliceValues(v)
 		if !ok {
 			return false
 		}
 		for _, item := range xs {
-			if matchPatternCompiled(item, node.Child, binds) {
+			if matchPatternCompiledDepth(item, node.Child, binds, depth+1) {
 				return true
 			}
 		}
@@ -2901,7 +4831,7 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 			return false
 		}
 		for _, item := range xs {
-			if !matchPatternCompiled(item, node.Child, binds) {
+			if !matchPatternCompiledDepth(item, node.Child, binds, depth+1) {
 				return false
 			}
 		}
@@ -2912,7 +4842,7 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 			if !exists {
 				val = missingValue{}
 			}
-			if !matchPatternCompiled(val, field.Node, binds) {
+			if !matchPatternCompiledDepth(val, field.Node, binds, depth+1) {
 				return false
 			}
 		}
@@ -2929,7 +4859,7 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 			return false
 		}
 		for i, child := range node.Children {
-			if !matchPatternCompiled(items[i], child, binds) {
+			if !matchPatternCompiledDepth(items[i], child, binds, depth+1) {
 				return false
 			}
 		}
@@ -2952,13 +4882,13 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 		return equalLoose(v, node.Literal)
 	case patternNot:
 		scratch := patternBindPool.Get().(map[string]any)
-		ok := !matchPatternCompiled(v, node.Child, scratch)
+		ok := !matchPatternCompiledDepth(v, node.Child, scratch, depth+1)
 		putPatternBinds(scratch)
 		return ok
 	case patternAlt:
 		for _, child := range node.Children {
 			local := patternBindPool.Get().(map[string]any)
-			if matchPatternCompiled(v, child, local) {
+			if matchPatternCompiledDepth(v, child, local, depth+1) {
 				for k, val := range local {
 					binds[k] = val
 				}
@@ -2969,7 +4899,7 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 		}
 		return false
 	case patternAlias:
-		if !matchPatternCompiled(v, node.Child, binds) {
+		if !matchPatternCompiledDepth(v, node.Child, binds, depth+1) {
 			return false
 		}
 		binds[node.Name] = v
@@ -2979,7 +4909,7 @@ func matchPatternCompiled(v any, node *patternNode, binds map[string]any) bool {
 			return false
 		}
 		for _, child := range node.Children {
-			if !matchPatternCompiled(v, child, binds) {
+			if !matchPatternCompiledDepth(v, child, binds, depth+1) {
 				return false
 			}
 		}
@@ -3021,6 +4951,13 @@ func bindObjectRest(v any, fields []patternField, restName string, binds map[str
 }
 
 func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
+	return matchPatternRawDepth(v, pattern, binds, 0)
+}
+
+func matchPatternRawDepth(v any, pattern string, binds map[string]any, depth int) bool {
+	if depth > maxPatternDepth {
+		return false
+	}
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		return false
@@ -3030,7 +4967,7 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 			break
 		}
 		local := map[string]any{}
-		if matchPatternRaw(v, alt, local) {
+		if matchPatternRawDepth(v, alt, local, depth+1) {
 			for k, val := range local {
 				binds[k] = val
 			}
@@ -3038,14 +4975,14 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 		}
 	}
 	if strings.HasPrefix(pattern, "not ") {
-		return !matchPatternRaw(v, strings.TrimSpace(pattern[len("not "):]), map[string]any{})
+		return !matchPatternRawDepth(v, strings.TrimSpace(pattern[len("not "):]), map[string]any{}, depth+1)
 	}
 	if parts := splitTopLevelWord(pattern, "as"); len(parts) == 2 {
 		name := strings.TrimSpace(parts[1])
 		if !isBindName(name) || name == "_" {
 			return false
 		}
-		if !matchPatternRaw(v, parts[0], binds) {
+		if !matchPatternRawDepth(v, parts[0], binds, depth+1) {
 			return false
 		}
 		binds[name] = v
@@ -3072,7 +5009,7 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 		if !ok || !opt.Present {
 			return false
 		}
-		return matchPatternRaw(opt.Value, pattern[len("SOME("):len(pattern)-1], binds)
+		return matchPatternRawDepth(opt.Value, pattern[len("SOME("):len(pattern)-1], binds, depth+1)
 	}
 	if (strings.HasPrefix(pattern, "ANY(") || strings.HasPrefix(pattern, "EXISTS(")) && strings.HasSuffix(pattern, ")") {
 		xs, ok := sliceValues(v)
@@ -3083,7 +5020,7 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 		inner := pattern[open+1 : len(pattern)-1]
 		for _, item := range xs {
 			local := map[string]any{}
-			if matchPatternRaw(item, inner, local) {
+			if matchPatternRawDepth(item, inner, local, depth+1) {
 				for k, val := range local {
 					binds[k] = val
 				}
@@ -3099,17 +5036,17 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 		}
 		inner := pattern[len("ALL(") : len(pattern)-1]
 		for _, item := range xs {
-			if !matchPatternRaw(item, inner, map[string]any{}) {
+			if !matchPatternRawDepth(item, inner, map[string]any{}, depth+1) {
 				return false
 			}
 		}
 		return true
 	}
 	if strings.HasPrefix(pattern, "{") && strings.HasSuffix(pattern, "}") {
-		return matchObjectPattern(v, pattern[1:len(pattern)-1], binds)
+		return matchObjectPatternDepth(v, pattern[1:len(pattern)-1], binds, depth)
 	}
 	if strings.HasPrefix(pattern, "[") && strings.HasSuffix(pattern, "]") {
-		return matchListPattern(v, pattern[1:len(pattern)-1], binds)
+		return matchListPatternDepth(v, pattern[1:len(pattern)-1], binds, depth)
 	}
 	if name, typ, ok := splitTypedPattern(pattern); ok {
 		if !matchesTypeName(v, typ) {
@@ -3138,7 +5075,7 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 			if part == "" {
 				continue
 			}
-			if !matchPatternRaw(v, part, binds) {
+			if !matchPatternRawDepth(v, part, binds, depth+1) {
 				return false
 			}
 		}
@@ -3148,6 +5085,13 @@ func matchPatternRaw(v any, pattern string, binds map[string]any) bool {
 }
 
 func matchPatternValue(v, pattern any, binds map[string]any) bool {
+	return matchPatternValueDepth(v, pattern, binds, 0)
+}
+
+func matchPatternValueDepth(v, pattern any, binds map[string]any, depth int) bool {
+	if depth > maxPatternDepth {
+		return false
+	}
 	switch p := pattern.(type) {
 	case Symbol:
 		return p == SymbolANY || (p == SymbolNONE && v == nil)
@@ -3155,11 +5099,11 @@ func matchPatternValue(v, pattern any, binds map[string]any) bool {
 		if !p.Present {
 			return v == nil
 		}
-		return matchPatternValue(v, p.Value, binds)
+		return matchPatternValueDepth(v, p.Value, binds, depth+1)
 	case AllPattern:
-		return matchPatternRaw(v, "ALL("+p.Pattern+")", binds)
+		return matchPatternRawDepth(v, "ALL("+p.Pattern+")", binds, depth+1)
 	case AnyPattern:
-		return matchPatternRaw(v, "ANY("+p.Pattern+")", binds)
+		return matchPatternRawDepth(v, "ANY("+p.Pattern+")", binds, depth+1)
 	default:
 		return equalLoose(v, p)
 	}
@@ -3174,7 +5118,7 @@ func isPatternValue(v any) bool {
 	}
 }
 
-func matchObjectPattern(v any, body string, binds map[string]any) bool {
+func matchObjectPatternDepth(v any, body string, binds map[string]any, depth int) bool {
 	used := map[string]bool{}
 	restName := ""
 	for _, field := range splitTopLevel(body, ',') {
@@ -3200,7 +5144,7 @@ func matchObjectPattern(v any, body string, binds map[string]any) bool {
 		if !exists {
 			val = missingValue{}
 		}
-		if !matchPatternRaw(val, pat, binds) {
+		if !matchPatternRawDepth(val, pat, binds, depth+1) {
 			return false
 		}
 	}
@@ -3231,7 +5175,7 @@ func matchObjectPattern(v any, body string, binds map[string]any) bool {
 	return true
 }
 
-func matchListPattern(v any, body string, binds map[string]any) bool {
+func matchListPatternDepth(v any, body string, binds map[string]any, depth int) bool {
 	items, ok := sliceValues(v)
 	if !ok {
 		return false
@@ -3252,7 +5196,7 @@ func matchListPattern(v any, body string, binds map[string]any) bool {
 			hasRest = true
 			continue
 		}
-		if need >= len(items) || !matchPatternRaw(items[need], part, binds) {
+		if need >= len(items) || !matchPatternRawDepth(items[need], part, binds, depth+1) {
 			return false
 		}
 		need++
@@ -3400,6 +5344,13 @@ func mergeVars(vars map[string]any, binds map[string]any) map[string]any {
 }
 
 func EvalCondition(c *Condition, vars map[string]any, opts *EvalOptions) (bool, error) {
+	return evalConditionDepth(c, vars, opts, 0)
+}
+
+func evalConditionDepth(c *Condition, vars map[string]any, opts *EvalOptions, depth int) (bool, error) {
+	if depth > defaultMaxExprDepth {
+		return false, fmt.Errorf("condition nesting depth exceeds limit %d", defaultMaxExprDepth)
+	}
 	if c == nil {
 		return true, nil
 	}
@@ -3415,7 +5366,7 @@ func EvalCondition(c *Condition, vars map[string]any, opts *EvalOptions) (bool, 
 		return truthy(v), nil
 	case "all":
 		for _, child := range c.Children {
-			ok, err := EvalCondition(child, vars, opts)
+			ok, err := evalConditionDepth(child, vars, opts, depth+1)
 			if err != nil || !ok {
 				return ok, err
 			}
@@ -3423,7 +5374,7 @@ func EvalCondition(c *Condition, vars map[string]any, opts *EvalOptions) (bool, 
 		return true, nil
 	case "any":
 		for _, child := range c.Children {
-			ok, err := EvalCondition(child, vars, opts)
+			ok, err := evalConditionDepth(child, vars, opts, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -3436,11 +5387,11 @@ func EvalCondition(c *Condition, vars map[string]any, opts *EvalOptions) (bool, 
 		if len(c.Children) == 0 {
 			return true, nil
 		}
-		ok, err := EvalCondition(c.Children[0], vars, opts)
+		ok, err := evalConditionDepth(c.Children[0], vars, opts, depth+1)
 		return !ok, err
 	case "none":
 		for _, child := range c.Children {
-			ok, err := EvalCondition(child, vars, opts)
+			ok, err := evalConditionDepth(child, vars, opts, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -3862,11 +5813,46 @@ func uniqueList(xs []any) []any {
 	return out
 }
 
+// makeRangeValues builds lo..hi (inclusive) or lo..<hi (exclusive) as a
+// list of ints, ascending or descending, capped at maxExprListItems.
+func makeRangeValues(lo, hi any, inclusive bool) ([]any, error) {
+	start, ok := intScalarValue(lo)
+	if !ok {
+		return nil, fmt.Errorf("range bounds must be integers")
+	}
+	end, ok := intScalarValue(hi)
+	if !ok {
+		return nil, fmt.Errorf("range bounds must be integers")
+	}
+	if inclusive {
+		if end >= start {
+			end++
+		} else {
+			end--
+		}
+	}
+	step := 1
+	if end < start {
+		step = -1
+	}
+	return rangeValues(start, end, step)
+}
+
 func rangeValues(start, end, step int) ([]any, error) {
 	if step == 0 {
 		return nil, fmt.Errorf("range step must not be zero")
 	}
-	var out []any
+	// Count first (int64 math) so a huge range errors instead of allocating.
+	var count int64
+	if step > 0 && end > start {
+		count = (int64(end) - int64(start) + int64(step) - 1) / int64(step)
+	} else if step < 0 && end < start {
+		count = (int64(start) - int64(end) - int64(step) - 1) / (-int64(step))
+	}
+	if count > maxExprListItems {
+		return nil, fmt.Errorf("range output exceeds %d items", maxExprListItems)
+	}
+	out := make([]any, 0, count)
 	if step > 0 {
 		for i := start; i < end; i += step {
 			out = append(out, i)
@@ -4336,6 +6322,22 @@ func likeToRegex(pattern string, caseInsensitive bool) string {
 	return sb.String()
 }
 
+// compileRegexCached compiles pattern through the bounded regex cache.
+func compileRegexCached(pattern string) (*regexp.Regexp, error) {
+	return compileRegexCachedAs(pattern, pattern)
+}
+
+func compileRegexCachedAs(key, pattern string) (*regexp.Regexp, error) {
+	if cached, ok := regexCache.get(key); ok {
+		return cached, nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	return regexCache.put(key, re), nil
+}
+
 func evalLike(a, b any, caseInsensitive bool) (bool, error) {
 	as := fmt.Sprint(a)
 	bs := fmt.Sprint(b)
@@ -4344,17 +6346,9 @@ func evalLike(a, b any, caseInsensitive bool) (bool, error) {
 		key = "ilike:"
 	}
 	key += bs
-	var re *regexp.Regexp
-	if cached, ok := regexCache.Load(key); ok {
-		re = cached.(*regexp.Regexp)
-	} else {
-		rxStr := likeToRegex(bs, caseInsensitive)
-		var err error
-		re, err = regexp.Compile(rxStr)
-		if err != nil {
-			return false, err
-		}
-		regexCache.Store(key, re)
+	re, err := compileRegexCachedAs(key, likeToRegex(bs, caseInsensitive))
+	if err != nil {
+		return false, err
 	}
 	return re.MatchString(as), nil
 }
@@ -4551,7 +6545,7 @@ func (e *exprParser) collectRef(first token) string {
 	}
 	var b strings.Builder
 	b.WriteString(first.text)
-	for e.peek().kind == tokDot {
+	for e.peek().kind == tokDot && e.peekN(1).kind == tokIdent {
 		e.next()
 		b.WriteByte('.')
 		b.WriteString(e.next().text)
@@ -4561,7 +6555,7 @@ func (e *exprParser) collectRef(first token) string {
 
 func (e *exprParser) lookupRef(first token) any {
 	cur := lookupPart(e.vars, first.text)
-	for e.peek().kind == tokDot {
+	for e.peek().kind == tokDot && e.peekN(1).kind == tokIdent {
 		e.next()
 		cur = lookupPart(cur, e.next().text)
 	}
@@ -4579,7 +6573,7 @@ func (e *exprParser) isTimeNow(first token) bool {
 
 func (e *exprParser) isDottedCall() bool {
 	i := e.pos
-	for i+1 < len(e.toks) && e.toks[i].kind == tokDot {
+	for i+1 < len(e.toks) && e.toks[i].kind == tokDot && e.toks[i+1].kind == tokIdent {
 		i += 2
 	}
 	return i < len(e.toks) && e.toks[i].kind == tokLParen

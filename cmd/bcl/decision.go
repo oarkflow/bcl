@@ -53,7 +53,22 @@ func decisionCompileOptions(path string) *bcl.Options {
 	return projectCompileOptions(path, "")
 }
 
+// decisionCompileOptionsWithCaps applies explicit -allow-env/-allow-time
+// flags. Defaults (both allowed) preserve historical decision-command
+// behaviour; pass -allow-env=false to deny.
+func decisionCompileOptionsWithCaps(path string, caps *capabilityFlags) *bcl.Options {
+	opts := projectCompileOptions(path, "")
+	if caps != nil {
+		caps.apply(opts)
+	}
+	return opts
+}
+
 func compileDecision(path string) (*bcl.DecisionProgram, error) {
+	return compileDecisionWithCaps(path, nil)
+}
+
+func compileDecisionWithCaps(path string, caps *capabilityFlags) (*bcl.DecisionProgram, error) {
 	project, projectErr := bcl.FindProject(path)
 	if projectErr == nil {
 		if isDir(path) {
@@ -67,13 +82,13 @@ func compileDecision(path string) (*bcl.DecisionProgram, error) {
 		if err != nil {
 			return nil, err
 		}
-		return project.CompileDocument(doc, decisionCompileOptions(path))
+		return project.CompileDocument(doc, decisionCompileOptionsWithCaps(path, caps))
 	} else if !errors.Is(projectErr, bcl.ErrProjectNotFound) {
 		return nil, projectErr
 	} else if isDir(path) {
-		return bcl.CompileDecisionDir(path, decisionCompileOptions(path))
+		return bcl.CompileDecisionDir(path, decisionCompileOptionsWithCaps(path, caps))
 	}
-	program, err := bcl.CompileDecisionFile(path, decisionCompileOptions(path))
+	program, err := bcl.CompileDecisionFile(path, decisionCompileOptionsWithCaps(path, caps))
 	if err != nil {
 		return nil, fmt.Errorf("compile %s: %w", path, err)
 	}
@@ -89,13 +104,15 @@ func runDecisionEval(args []string, out io.Writer, counterfactual bool) error {
 	decisionID := fs.String("decision", "", "decision id")
 	inputPath := fs.String("input", "", "input JSON file")
 	jsonOut := fs.Bool("json", false, "emit versioned JSON")
+	caps := addCapabilityFlags(fs, true, true)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || *decisionID == "" || *inputPath == "" {
 		return fmt.Errorf("%s requires -decision, -input, and one BCL file", name)
 	}
-	program, err := compileDecision(fs.Arg(0))
+	caps.capture(fs)
+	program, err := compileDecisionWithCaps(fs.Arg(0), caps)
 	if err != nil {
 		return err
 	}
@@ -105,9 +122,9 @@ func runDecisionEval(args []string, out io.Writer, counterfactual bool) error {
 	}
 	var result *bcl.DecisionResult
 	if counterfactual {
-		result, err = bcl.CounterfactualDecision(program, *decisionID, input, decisionCompileOptions(fs.Arg(0)))
+		result, err = bcl.CounterfactualDecision(program, *decisionID, input, decisionCompileOptionsWithCaps(fs.Arg(0), caps))
 	} else {
-		result, err = bcl.EvaluateDecision(program, *decisionID, input, decisionCompileOptions(fs.Arg(0)))
+		result, err = bcl.EvaluateDecision(program, *decisionID, input, decisionCompileOptionsWithCaps(fs.Arg(0), caps))
 	}
 	if err != nil {
 		return err
@@ -141,18 +158,20 @@ func runDecisionBatch(args []string, out io.Writer) error {
 	datasetID := fs.String("dataset", "", "dataset id in the BCL program")
 	casesPath := fs.String("cases", "", "JSON file containing an array of decision cases")
 	jsonOut := fs.Bool("json", false, "emit versioned JSON")
+	caps := addCapabilityFlags(fs, true, true)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || *decisionID == "" || ((*datasetID == "") == (*casesPath == "")) {
 		return errors.New("decision batch requires -decision, exactly one of -dataset or -cases, and one BCL file")
 	}
+	caps.capture(fs)
 	path := fs.Arg(0)
-	program, err := compileDecision(path)
+	program, err := compileDecisionWithCaps(path, caps)
 	if err != nil {
 		return err
 	}
-	opts := decisionCompileOptions(path)
+	opts := decisionCompileOptionsWithCaps(path, caps)
 	var report *bcl.DecisionBatchReport
 	if *datasetID != "" {
 		report, err = bcl.EvaluateDecisionDataset(program, *decisionID, *datasetID, opts)
@@ -200,21 +219,23 @@ func runDecisionCompare(args []string, out io.Writer) error {
 	casesPath := fs.String("cases", "", "JSON file containing an array of decision cases")
 	jsonOut := fs.Bool("json", false, "emit versioned JSON")
 	failOnChange := fs.Bool("fail-on-change", false, "return an error when any result changes")
+	caps := addCapabilityFlags(fs, true, true)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 || *decisionID == "" || ((*datasetID == "") == (*casesPath == "")) {
 		return errors.New("decision compare requires -decision, exactly one of -dataset or -cases, and BASE_FILE CANDIDATE_FILE")
 	}
-	base, err := compileDecision(fs.Arg(0))
+	caps.capture(fs)
+	base, err := compileDecisionWithCaps(fs.Arg(0), caps)
 	if err != nil {
 		return err
 	}
-	candidate, err := compileDecision(fs.Arg(1))
+	candidate, err := compileDecisionWithCaps(fs.Arg(1), caps)
 	if err != nil {
 		return err
 	}
-	opts := decisionCompileOptions(fs.Arg(0))
+	opts := decisionCompileOptionsWithCaps(fs.Arg(0), caps)
 	var report *bcl.DecisionCompareReport
 	if *datasetID != "" {
 		report, err = bcl.CompareDecisionDataset(base, candidate, *decisionID, *datasetID, opts)
@@ -261,18 +282,20 @@ func runDecisionGates(args []string, out io.Writer) error {
 	fs := decisionFlags("decision gates")
 	bundleID := fs.String("bundle", "", "bundle id; empty evaluates every gate")
 	jsonOut := fs.Bool("json", false, "emit versioned JSON")
+	caps := addCapabilityFlags(fs, true, true)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return errors.New("decision gates requires one BCL file")
 	}
+	caps.capture(fs)
 	path := fs.Arg(0)
-	program, err := compileDecision(path)
+	program, err := compileDecisionWithCaps(path, caps)
 	if err != nil {
 		return err
 	}
-	report, err := bcl.EvaluateDecisionGates(program, *bundleID, decisionCompileOptions(path))
+	report, err := bcl.EvaluateDecisionGates(program, *bundleID, decisionCompileOptionsWithCaps(path, caps))
 	if err != nil {
 		return err
 	}

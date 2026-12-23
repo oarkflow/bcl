@@ -3,262 +3,53 @@
   "name": "BCL",
   "scopeName": "source.bcl",
   "patterns": [
-    {
-      "include": "#comments"
-    },
-    {
-      "include": "#strings"
-    },
-    {
-      "include": "#declarations"
-    },
-    {
-      "include": "#numbers"
-    },
-    {
-      "include": "#keywords"
-    },
-    {
-      "include": "#functions"
-    },
-    {
-      "include": "#types"
-    },
-    {
-      "include": "#blocks"
-    },
-    {
-      "include": "#conditionExpressions"
-    },
-    {
-      "include": "#properties"
-    },
-    {
-      "include": "#operators"
-    },
-    {
-      "include": "#punctuation"
-    }
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#blocks" }
   ],
   "repository": {
     "comments": {
       "patterns": [
-        {
-          "name": "comment.line.number-sign.bcl",
-          "match": "#.*$"
-        },
-        {
-          "name": "comment.line.double-slash.bcl",
-          "match": "//.*$"
-        },
-        {
-          "name": "comment.block.bcl",
-          "begin": "/\\*",
-          "end": "\\*/"
-        }
+        { "name": "comment.line.number-sign.bcl", "match": "#.*$" },
+        { "name": "comment.line.double-slash.bcl", "match": "//.*$" },
+        { "name": "comment.block.bcl", "begin": "/\\*", "end": "\\*/" }
       ]
     },
     "strings": {
       "patterns": [
-        {
-          "name": "string.quoted.double.bcl",
-          "begin": "\"",
-          "end": "\"",
-          "patterns": [
-            {
-              "name": "constant.character.escape.bcl",
-              "match": "\\\\."
-            }
-          ]
-        },
-        {
-          "name": "string.quoted.raw.bcl",
-          "begin": "`",
-          "end": "`"
-        },
-        {
-          "name": "string.quoted.single.bcl",
-          "begin": "'",
-          "end": "'",
-          "patterns": [
-            {
-              "name": "constant.character.escape.bcl",
-              "match": "\\\\."
-            }
-          ]
-        },
-        {
-          "name": "string.unquoted.heredoc.bcl",
-          "begin": "<<\\s*([A-Za-z_][A-Za-z0-9_-]*)",
-          "end": "^\\s*\\1\\s*$"
-        }
-      ]
-    },
-    "numbers": {
-      "patterns": [
-        {
-          "name": "constant.numeric.bcl",
-          "match": "\\b-?\\d+(?:\\.\\d+)?(?:[A-Za-z]+)?\\b|\\b\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}Z)?\\b"
-        }
+        { "name": "string.quoted.double.bcl", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.bcl", "match": "\\\\." }] },
+        { "name": "string.quoted.single.bcl", "begin": "'", "end": "'" },
+        { "name": "string.quoted.raw.bcl", "begin": "`", "end": "`" }
       ]
     },
     "keywords": {
       "patterns": [
         {
           "name": "keyword.control.bcl",
-          "match": "\\b(import|as|const|type|schema|options|fields|validate_required_fields|validate_field_types|required|optional|ref|enum|default|title|description|doc|deprecated|sensitive|generated|derived|read_only|write_only|nullable|unique_items|closed|additional_properties|min|max|exclusive_min|exclusive_max|multiple_of|min_len|max_len|min_items|max_items|min_props|max_props|pattern|format|content_encoding|content_media_type|examples|items|prefix_items|contains|pattern_properties|dependent_required|lt_field|lte_field|gt_field|gte_field|eq_field|all_of|any_of|one_of|not|classification|audit|explain|pii|policy_tag|owner|severity|when|override|use|match|case|else|if|then|row|record|approval|outcome|obligation|advice|event|governance|chain|watch|step|routes|route|lifecycle|phase|entity|entity_key|method|threshold|window|ttl|sink|distinct|decay|cooldown|reset|headers|body|body_code|body_message|format|field|metric|metrics|policy_package|action_catalog|output_contract|standard_facts|response_classifier|response|lifecycle_test|policy_overlay|capabilities|actions|state|external|contract|severities|sinks|retries|schema|healthy_below|unhealthy_at_or_above|expected_client_statuses|metadata|attributes|reason|reason_code|priority|hit_policy|final_action|blocking|status|retry_after_seconds|grace_attempts|channel|layer|environment|profile|result|id)\\b|\\bx_[A-Za-z0-9_]+\\b"
+          "match": "\\b(import|as|schema|required|optional|const|param|type|predicate|set|namespace|profile|override|module|test|test_matrix|case|when|then|else|all|any|not|none|decision_table|decision_schema|rule_set|rule|row|ranking|dataset|gate|decision_bundle|decision_release|hit_policy|default|priority|effect|decision|reason|reason_code|true|false|null)\\b"
         },
         {
-          "name": "constant.language.boolean.bcl",
-          "match": "\\b(true|false)\\b"
-        },
-        {
-          "name": "constant.language.null.bcl",
-          "match": "\\bnull\\b"
-        },
-        {
-          "name": "keyword.control.block.bcl",
-          "match": "\\b(bcl|namespace|profile|module|runtime|evaluation|audit|context|session|policy|rule|set|predicate|pipeline|step|connection|http|connector|source|action|file|command|output|phase|decision_schema|decision_table|rule_set|ranking|dataset|reason_code_catalog|decision_bundle|decision_release|gate|test_matrix|rule_template|row|record|case|outcome|obligation|advice|event|approval|governance|chain|watch|routes|route|lifecycle|policy_overlay|policy_package|action_catalog|output_contract|standard_facts|response_classifier|lifecycle_test|allow|deny|require_review|all|any|not|none|then|retry|auth|headers|capture|on_status|map|body|format|field|include|metadata|attributes|expect|input|request|response)\\b(?=\\s*(?:\"|[A-Za-z0-9_.-]+)?\\s*\\{)"
+          "name": "keyword.operator.bcl",
+          "match": "\\b(IN|NOT IN|CONTAINS|HAS_ANY|HAS_ALL|HAS|BETWEEN|LIKE|ILIKE|MATCHES|STARTS_WITH|ENDS_WITH|IS NULL|IS NOT NULL|EXISTS)\\b"
         }
       ]
     },
-    "declarations": {
+    "constants": {
       "patterns": [
-        {
-          "match": "\\b(const)\\s+([A-Z_][A-Z0-9_]*)",
-          "captures": {
-            "1": {
-              "name": "keyword.control.bcl"
-            },
-            "2": {
-              "name": "entity.name.constant.bcl"
-            }
-          }
-        },
-        {
-          "match": "\\b(schema|type|param|decision_schema|decision_table|dataset|test_matrix|rule_template|reason_code_catalog|decision_bundle|decision_release|gate|ranking|rule_set|chain|watch|routes|route|lifecycle|phase|policy_overlay|policy_package|action_catalog|output_contract|standard_facts|response_classifier|lifecycle_test)\\s+([A-Za-z_][A-Za-z0-9_-]*|\"[^\"]+\")",
-          "captures": {
-            "1": {
-              "name": "keyword.control.bcl"
-            },
-            "2": {
-              "name": "entity.name.type.bcl"
-            }
-          }
-        }
+        { "name": "constant.language.bcl", "match": "\\b(true|false|null|allow|deny|require_review)\\b" }
       ]
     },
-    "functions": {
+    "numbers": {
       "patterns": [
-        {
-          "name": "entity.name.function.bcl",
-          "match": "\\b(env(?:\\.(?:required|int|bool|float|duration|bytes|list))?|context(?:\\.(?:required|int|bool|float|duration|bytes|list))?|session(?:\\.(?:required|int|bool|float|duration|bytes|list))?|set|sensitive|regex|cidr|duration|ip|url|email|bytes|json|concat|lower|upper|trim|coalesce|now|current_timestamp|current_date|current_time|unix_timestamp|unix_millis|today|uuid|uuid_v4|random_uuid|unique_id|uid|date|time|datetime|timestamp|match|case|contains|exists|hash|base64)\\b(?=\\s*\\()"
-        },
-        {
-          "name": "entity.name.function.bcl",
-          "match": "\\b[A-Za-z_][A-Za-z0-9_.]*(?=\\s*\\()"
-        },
-        {
-          "name": "support.function.pattern.bcl",
-          "match": "\\b(MISSING|NULL|EXISTS|ANY)\\b"
-        }
-      ]
-    },
-    "types": {
-      "patterns": [
-        {
-          "name": "support.type.bcl",
-          "match": "\\b(any|string|number|int|float|bool|boolean|object|map|block|list|array|tuple|email|url|uri|date|date-time|datetime|time|duration|bytes|regex|cidr|ip|ipv4|ipv6|uuid)\\b"
-        },
-        {
-          "name": "constant.other.schema-format.bcl",
-          "match": "\\b(public|internal|confidential|restricted|operational|low|medium|high|critical|contact|phone|name|address|identifier|decision_input|customer_segment)\\b"
-        }
+        { "name": "constant.numeric.bcl", "match": "\\b[0-9][0-9_]*(\\.[0-9]+)?([eE][+-]?[0-9]+)?(ms|s|m|h|KB|MB|GB|KiB|MiB|GiB)?\\b" }
       ]
     },
     "blocks": {
       "patterns": [
-        {
-          "name": "entity.name.type.block.bcl",
-          "match": "^\\s*([A-Za-z_][A-Za-z0-9_-]*)(?=\\s+(?:\"|[A-Za-z0-9_-]+)\\s*\\{)",
-          "captures": {
-            "1": {
-              "name": "entity.name.type.block.bcl"
-            }
-          }
-        },
-        {
-          "name": "entity.name.tag.id.bcl",
-          "match": "\\b[A-Za-z_][A-Za-z0-9_.-]*\\b(?=\\s*\\{)"
-        },
-        {
-          "match": "\\b([A-Za-z_][A-Za-z0-9_-]*)\\s+([A-Za-z0-9_.-]+)(?=\\s*\\{)",
-          "captures": {
-            "1": {
-              "name": "entity.name.type.block.bcl"
-            },
-            "2": {
-              "name": "string.unquoted.label.bcl"
-            }
-          }
-        }
-      ]
-    },
-    "properties": {
-      "patterns": [
-        {
-          "name": "variable.other.property.bcl",
-          "match": "^\\s*([A-Za-z_][A-Za-z0-9_.-]*|\"[^\"]+\")(?=\\s+(?:[^\\s#/{]|$))",
-          "captures": {
-            "1": {
-              "name": "variable.other.property.bcl"
-            }
-          }
-        }
-      ]
-    },
-    "conditionExpressions": {
-      "patterns": [
-        {
-          "name": "variable.other.reference.bcl",
-          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+\\b"
-        },
-        {
-          "name": "constant.language.effect.bcl",
-          "match": "\\b(allow|deny|require_review|review|block|suspend|ban|notify|escalate|warning|rate_limit|healthy|failed_login|successful_login|admin_denied|unexpected_4xx|endpoint_5xx|app_5xx)\\b"
-        }
-      ]
-    },
-    "operators": {
-      "patterns": [
-        {
-          "name": "keyword.operator.bcl",
-          "match": "\\+=|==|!=|<=|>=|&&|\\|\\||=>|\\.\\.|[=<>!+*/%-]|(?i)\\b(in|not|not_in|contains|not_contains|starts_with|startswith|not_starts_with|ends_with|endswith|not_ends_with|matches|not_matches|like|not_like|ilike|not_ilike|has|has_any|has_all|between|not_between|exists|not_exists|empty|not_empty|equals|not_equals|greater_than|less_than|greater_or_equal|less_or_equal|and|or|is|to|as)\\b"
-        }
-      ]
-    },
-    "punctuation": {
-      "patterns": [
-        {
-          "name": "punctuation.section.braces.bcl",
-          "match": "[{}]"
-        },
-        {
-          "name": "punctuation.section.brackets.bcl",
-          "match": "[\\[\\]]"
-        },
-        {
-          "name": "punctuation.section.parens.bcl",
-          "match": "[()]"
-        },
-        {
-          "name": "punctuation.separator.comma.bcl",
-          "match": ","
-        },
-        {
-          "name": "punctuation.accessor.dot.bcl",
-          "match": "\\."
-        }
+        { "name": "entity.name.type.bcl", "match": "^\\s*[A-Za-z_][A-Za-z0-9_-]*(?=\\s+(\\\"[^\\\"]*\\\"|[A-Za-z_][A-Za-z0-9_-]*)?\\s*\\{)" }
       ]
     }
   }

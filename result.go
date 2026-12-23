@@ -553,6 +553,11 @@ func evalSimpleExprBool(expr string, input map[string]any) (bool, bool, error) {
 		return false, false, nil
 	}
 	exprLower := strings.ToLower(expr)
+	if len(exprLower) != len(expr) {
+		// Unicode lowercasing changed byte length; indexes into exprLower
+		// would not slice expr safely. Use the general evaluator.
+		return false, false, nil
+	}
 
 	// Range checks: between / not between
 	for _, bOp := range []struct {

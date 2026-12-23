@@ -1,0 +1,55 @@
+bcl { edition 2 strict true }
+
+module "pricing" {
+  version "2"
+
+  decision_schema "discount" {
+    effects [allow, deny]
+    default deny
+    strategy first_match
+  }
+
+  # collect_sum aggregates score deltas from every matching row.
+  decision_table "discount" {
+    default deny
+    hit_policy collect_sum
+
+    row "loyal" {
+      when { customer.years >= 2 }
+      then {
+        decision allow
+        score += 10
+      }
+      reason_code "LOYAL"
+    }
+    row "bulk" {
+      when { cart.items >= 10 }
+      then {
+        decision allow
+        score += cart.items
+      }
+      reason_code "BULK"
+    }
+    row "blocked" {
+      when { customer.blocked == true }
+      then {
+        decision deny
+        score = 0
+      }
+      reason_code "BLOCKED"
+    }
+  }
+
+  test "loyal bulk customer" {
+    decision "discount"
+    input {
+      customer.years 5
+      customer.blocked false
+      cart.items 12
+    }
+    expect {
+      effect allow
+      diagnostics none
+    }
+  }
+}

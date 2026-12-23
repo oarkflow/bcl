@@ -16,16 +16,49 @@ import (
 // ValidateSchemaValue validates a runtime value against a normalized BCL schema map.
 // The schema shape is intentionally JSON-like so it can be shared by block
 // validation, decision input validation, and schema export/import helpers.
+//
+// Named-schema references (ref, all_of/any_of/one_of/not/if/then/else, and
+// field types naming a schema) resolve against a registry carried in the
+// schema map under "schemas" (or "_schemas"): a map from schema name to
+// schema map. Without a registry an unresolved name is an unknown-type
+// diagnostic, never a silent pass.
 func ValidateSchemaValue(schemaName string, schema any, value any) []Diagnostic {
-	ctx := &schemaValidationContext{schemaName: schemaName, root: schema}
+	ctx := &schemaValidationContext{schemaName: schemaName, root: schema, schemas: map[string]any{}, types: map[string]string{}}
+	if m, ok := schema.(map[string]any); ok {
+		for _, key := range []string{"schemas", "_schemas"} {
+			if registry, ok := m[key].(map[string]any); ok {
+				for name, decl := range registry {
+					ctx.schemas[name] = decl
+				}
+			}
+		}
+		for _, key := range []string{"types", "_types"} {
+			if registry, ok := m[key].(map[string]any); ok {
+				for name, decl := range registry {
+					if str, ok := decl.(string); ok {
+						ctx.types[name] = str
+					}
+				}
+			}
+			if registry, ok := m[key].(map[string]string); ok {
+				for name, decl := range registry {
+					ctx.types[name] = decl
+				}
+			}
+		}
+		ctx.schemas[schemaName] = schema
+	}
 	ctx.validateSchema(schema, value, "", map[any]bool{})
-	return ctx.diags
+	return sortDiagnostics(applyDiagnosticCodes(ctx.diags))
 }
 
 type schemaValidationContext struct {
 	schemaName string
 	root       any
+	schemas    map[string]any
+	types      map[string]string
 	diags      []Diagnostic
+	depth      int
 }
 
 func (c *schemaValidationContext) validateSchema(schema any, value any, path string, stack map[any]bool) bool {
@@ -105,8 +138,12 @@ func (c *schemaValidationContext) validateFieldWithOptions(field map[string]any,
 	if ref := scalarString(field["ref"]); validateTypes && ref != "" {
 		c.validateTypeRef(ref, v, path)
 	}
-	if typ := scalarString(field["type"]); validateTypes && typ != "" && !runtimeTypeMatches(typ, v) {
-		c.add(path, fmt.Sprintf("should be %s", typ))
+	if typ := scalarString(field["type"]); validateTypes && typ != "" && !c.typeRefMatches(typ, v) {
+		if c.typeKnown(typ) {
+			c.addCode(path, CodeTypeMismatch, fmt.Sprintf("should be %s", typ))
+		} else {
+			c.addCode(path, CodeUnknownType, fmt.Sprintf("has unknown type %q", typ))
+		}
 		return false
 	}
 	if constValue, ok := field["const"]; ok && !equalLoose(v, constValue) {
@@ -212,7 +249,7 @@ func (c *schemaValidationContext) validateListConstraints(field map[string]any, 
 			c.validateTypeRef(typ, item, fmt.Sprintf("%s[%d]", path, i))
 		}
 	}
-	for i, typ := range stringList(field["prefix_items"]) {
+	for i, typ := range schemaStringList(field["prefix_items"]) {
 		if i >= len(items) {
 			break
 		}
@@ -243,20 +280,22 @@ func (c *schemaValidationContext) validateObjectConstraints(schema map[string]an
 	closed, _ := schema["closed"].(bool)
 	additional, hasAdditional := schema["additional_properties"].(bool)
 	if closed || hasAdditional && !additional {
-		for key := range obj {
+		for _, key := range sortedSchemaNames(obj) {
 			if known[key] || schemaKeyMatchesPatternProperties(key, patterns) {
 				continue
 			}
 			c.add(joinSchemaPath(path, key), "is not allowed by closed schema")
 		}
 	}
-	for key, typ := range patterns {
+	for _, key := range sortedSchemaNames(schemaPatternPropertiesAny(patterns)) {
+		typ := patterns[key]
 		re, err := regexp.Compile(key)
 		if err != nil {
 			c.add(path, fmt.Sprintf("has invalid pattern property %q", key))
 			continue
 		}
-		for prop, value := range obj {
+		for _, prop := range sortedSchemaNames(obj) {
+			value := obj[prop]
 			if re.MatchString(prop) {
 				c.validateTypeRef(typ, value, joinSchemaPath(path, prop))
 			}
@@ -266,7 +305,13 @@ func (c *schemaValidationContext) validateObjectConstraints(schema map[string]an
 
 func (c *schemaValidationContext) validateDependentRequired(field map[string]any, obj map[string]any, path string) {
 	deps := schemaDependentRequired(field["dependent_required"])
-	for key, required := range deps {
+	keys := make([]string, 0, len(deps))
+	for key := range deps {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		required := deps[key]
 		if _, ok := obj[key]; !ok {
 			continue
 		}
@@ -279,9 +324,10 @@ func (c *schemaValidationContext) validateDependentRequired(field map[string]any
 }
 
 func (c *schemaValidationContext) validateCrossField(field map[string]any, v any, obj map[string]any, path string) {
-	for key, op := range map[string]string{
-		"lt_field": "<", "lte_field": "<=", "gt_field": ">", "gte_field": ">=", "eq_field": "==",
+	for _, pair := range []struct{ key, op string }{
+		{"lt_field", "<"}, {"lte_field", "<="}, {"gt_field", ">"}, {"gte_field", ">="}, {"eq_field", "=="},
 	} {
+		key, op := pair.key, pair.op
 		otherName := scalarString(field[key])
 		if otherName == "" {
 			continue
@@ -320,10 +366,10 @@ func schemaCompareValues(left, right any, op string) bool {
 }
 
 func (c *schemaValidationContext) validateCompositions(field map[string]any, v any, path string) {
-	for _, typ := range stringList(field["all_of"]) {
+	for _, typ := range schemaStringList(field["all_of"]) {
 		c.validateTypeRef(typ, v, path)
 	}
-	if xs := stringList(field["any_of"]); len(xs) > 0 {
+	if xs := schemaStringList(field["any_of"]); len(xs) > 0 {
 		matches := 0
 		for _, typ := range xs {
 			if c.typeRefMatches(typ, v) {
@@ -334,7 +380,7 @@ func (c *schemaValidationContext) validateCompositions(field map[string]any, v a
 			c.add(path, "does not match any allowed schema")
 		}
 	}
-	if xs := stringList(field["one_of"]); len(xs) > 0 {
+	if xs := schemaStringList(field["one_of"]); len(xs) > 0 {
 		matches := 0
 		for _, typ := range xs {
 			if c.typeRefMatches(typ, v) {
@@ -371,22 +417,201 @@ func (c *schemaValidationContext) validateTypeRef(typ string, v any, path string
 		return
 	}
 	if !c.typeRefMatches(typ, v) {
-		c.add(path, fmt.Sprintf("should match %s", typ))
+		// Named schema: surface the nested field errors, not just
+		// "should match".
+		if schema, ok := c.schemas[strings.TrimSuffix(strings.TrimSpace(typ), "?")]; ok {
+			if obj, isObj := v.(map[string]any); isObj && c.depth < 100 {
+				c.depth++
+				before := len(c.diags)
+				c.validateSchema(schema, obj, path, map[any]bool{})
+				c.depth--
+				if len(c.diags) > before {
+					return
+				}
+			}
+		}
+		if c.typeKnown(typ) {
+			c.addCode(path, CodeTypeMismatch, fmt.Sprintf("should match %s", typ))
+		} else {
+			c.addCode(path, CodeUnknownType, fmt.Sprintf("has unknown type %q", typ))
+		}
 	}
 }
 
+// typeKnown reports whether every name in a type expression is a builtin or
+// a schema in the registry.
+func (c *schemaValidationContext) typeKnown(typ string) bool {
+	schemas := make(map[string]*SchemaDecl, len(c.schemas))
+	for name := range c.schemas {
+		schemas[name] = nil
+	}
+	return typeExprKnown(typ, schemas, c.types)
+}
+
+// typeRefMatches checks a runtime value against a type expression: unions,
+// optionals, generic list/set/map/tuple element types, builtins, and named
+// schemas resolved through the registry (recursively, cycle-safe).
 func (c *schemaValidationContext) typeRefMatches(typ string, v any) bool {
+	if c.depth > 100 {
+		return false
+	}
+	typ = strings.TrimSpace(typ)
 	if typ == "" || typ == "any" {
 		return true
 	}
-	if runtimeTypeMatches(typ, v) {
+	for _, alt := range splitTypeUnion(typ, '|') {
+		if c.typePartMatches(alt, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *schemaValidationContext) typePartMatches(typ string, v any) bool {
+	typ = strings.TrimSpace(typ)
+	if strings.HasSuffix(typ, "?") {
+		if v == nil {
+			return true
+		}
+		typ = strings.TrimSpace(strings.TrimSuffix(typ, "?"))
+	}
+	base := resolveBuiltinAlias(typeBaseName(typ))
+	inner := genericInner(typ)
+	switch base {
+	case "list", "array", "set":
+		items, ok := sliceValues(v)
+		if !ok {
+			// Set-expanded collection: { use set("writes") } reaches runtime
+			// validation as a map; it is a list at the schema boundary.
+			if m, isMap := v.(map[string]any); isMap && len(m) > 0 {
+				for k, val := range m {
+					if k == "use" || val == nil || val == "" {
+						continue
+					}
+					return false
+				}
+				return true
+			}
+			return false
+		}
+		if inner == "" {
+			return true
+		}
+		elem := splitTypeList(inner)[0]
+		for _, item := range items {
+			if !c.typeRefMatches(elem, item) {
+				return false
+			}
+		}
 		return true
+	case "map":
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return false
+		}
+		if inner == "" {
+			return true
+		}
+		parts := splitTypeList(inner)
+		if len(parts) != 2 {
+			return false
+		}
+		for _, key := range sortedSchemaNames(obj) {
+			if !c.typeRefMatches(parts[0], key) || !c.typeRefMatches(parts[1], obj[key]) {
+				return false
+			}
+		}
+		return true
+	case "tuple":
+		items, ok := sliceValues(v)
+		if !ok {
+			return false
+		}
+		if inner == "" {
+			return true
+		}
+		parts := splitTypeList(inner)
+		if len(parts) != len(items) {
+			return false
+		}
+		for i, part := range parts {
+			if !c.typeRefMatches(part, items[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if i := strings.LastIndexByte(base, '.'); i >= 0 {
+		base = base[i+1:]
+	}
+	if alias, ok := c.types[base]; ok && alias != typ {
+		c.depth++
+		ok := c.typeRefMatches(alias, v)
+		c.depth--
+		return ok
+	}
+	if schema, ok := c.schemas[base]; ok {
+		// Trial validation: matching must not leak diagnostics, which is
+		// what any_of/one_of/not/if rely on.
+		before := len(c.diags)
+		c.depth++
+		ok := c.validateSchema(schema, v, "", map[any]bool{})
+		c.depth--
+		c.diags = c.diags[:before]
+		return ok
+	}
+	if !builtinTypeNames[base] {
+		return false
+	}
+	if base == "any" || base == "expression" || base == "enum" {
+		return true
+	}
+	if base == "int" || base == "integer" {
+		_, ok := intScalarValue(v)
+		return ok
+	}
+	if base == "float" || base == "number" || base == "decimal" || base == "money" {
+		_, ok := numericFloat(v)
+		return ok
+	}
+	if base == "bool" || base == "boolean" {
+		_, ok := v.(bool)
+		return ok
+	}
+	if base == "object" || base == "block" {
+		_, ok := v.(map[string]any)
+		return ok
+	}
+	if base == "null" {
+		return v == nil
+	}
+	// String-shaped builtins, including typed wrappers such as
+	// {"$duration": "5s"} produced by the compiler.
+	if _, ok := v.(string); ok {
+		return true
+	}
+	if m, ok := v.(map[string]any); ok {
+		_, hasWrapper := m["$"+base]
+		return hasWrapper
 	}
 	return false
 }
 
 func (c *schemaValidationContext) add(path, msg string) {
-	c.diags = append(c.diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("schema %q value %q %s", c.schemaName, path, msg)})
+	code := CodeConstraintViolation
+	switch {
+	case strings.Contains(msg, "is required"):
+		code = CodeMissingRequiredField
+	case strings.Contains(msg, "should be") || strings.Contains(msg, "should match"):
+		code = CodeTypeMismatch
+	case strings.Contains(msg, "is not allowed"):
+		code = CodeUnknownField
+	}
+	c.addCode(path, code, msg)
+}
+
+func (c *schemaValidationContext) addCode(path, code, msg string) {
+	c.diags = append(c.diags, Diagnostic{Severity: "error", Code: code, Message: fmt.Sprintf("schema %q value %q %s", c.schemaName, path, msg)})
 }
 
 func joinSchemaPath(parent, child string) string {
@@ -441,6 +666,29 @@ func schemaValueKey(v any) string {
 	return string(b)
 }
 
+// schemaStringList accepts []string, []any and a single string. The shared
+// stringList helper only handles []any, which silently disabled schema
+// compositions stored as []string.
+func schemaStringList(v any) []string {
+	switch xs := v.(type) {
+	case []string:
+		return append([]string(nil), xs...)
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, x := range xs {
+			if s, ok := x.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		if xs != "" {
+			return []string{xs}
+		}
+	}
+	return nil
+}
+
 func schemaPatternProperties(v any) map[string]string {
 	out := map[string]string{}
 	switch x := v.(type) {
@@ -471,12 +719,20 @@ func schemaDependentRequired(v any) map[string][]string {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, raw := range x {
-			out[k] = stringList(raw)
+			out[k] = schemaStringList(raw)
 		}
 	case map[string][]string:
 		for k, raw := range x {
 			out[k] = append([]string(nil), raw...)
 		}
+	}
+	return out
+}
+
+func schemaPatternPropertiesAny(m map[string]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
 	}
 	return out
 }

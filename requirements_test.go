@@ -176,24 +176,29 @@ func TestCLISmoke(t *testing.T) {
 	if err := os.WriteFile(input, []byte(`{"subject":{"roles":["admin"]}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// Build the CLI once and reuse it: four cold `go run` builds with fresh
+	// caches made this test minutes long and /tmp-space hungry.
+	bin := filepath.Join(t.TempDir(), "bcl")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/bcl")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build ./cmd/bcl failed: %v\n%s", err, out)
+	}
 	for _, args := range [][]string{
-		{"run", "./cmd/bcl", "validate", "--strict", "example/workflows.bcl"},
-		{"run", "./cmd/bcl", "compile", "--allow-env", "example/workflows.bcl"},
-		{"run", "./cmd/bcl", "explain", "--input", input, "example/workflows.bcl"},
-		{"run", "./cmd/bcl", "simulate", "--input", input, "example/workflows.bcl"},
+		{"validate", "--strict", "example/workflows.bcl"},
+		{"compile", "--allow-env", "example/workflows.bcl"},
+		{"explain", "--input", input, "example/workflows.bcl"},
+		{"simulate", "--input", input, "example/workflows.bcl"},
 	} {
-		cmd := exec.Command("go", args...)
-		cache := filepath.Join(t.TempDir(), "gocache")
+		cmd := exec.Command(bin, args...)
 		cmd.Env = append(os.Environ(),
-			"GOCACHE="+cache,
-			"DATABASE_URL=postgres://example/processgate",
+			"DATABASE_URL=postgres://localhost/processgate",
 			"TLS_KEY=/tmp/key",
 			"DB_NAME=processgate",
 			"DB_USER=processgate",
-			"IDENTITY_API_TOKEN=example-token",
+			"IDENTITY_API_TOKEN=dev-token",
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("go %v failed: %v\n%s", args, err, out)
+			t.Fatalf("bcl %v failed: %v\n%s", args, err, out)
 		}
 	}
 }

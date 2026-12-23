@@ -1,0 +1,20 @@
+import "./shared.bcl" as shared
+
+bcl {
+  version "1.0"
+  strict true
+}
+
+module "greeting" {
+  source "./modules/greeting"
+
+  inputs {
+    tenant "org1"
+    region "NP"
+  }
+}
+
+service "billing" {
+  name "billing"
+  region "NP"
+}

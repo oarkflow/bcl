@@ -1,6 +1,9 @@
 package bcl
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // Diagnostic codes identify a class of problem independently of its wording.
 // Tooling needs that: a CI job suppressing one rule, an editor offering a fix, a
@@ -21,6 +24,7 @@ const (
 	CodeSyntaxDeclaration   = "BCL0001" // a statement did not start with a name, block, or declaration
 	CodeSyntaxValue         = "BCL0002" // a field name was not followed by a value
 	CodeUnterminatedLiteral = "BCL0003" // a string, heredoc, or block comment was never closed
+	CodeInvalidLiteral      = "BCL0004" // a numeric, duration, date or string-escape literal is malformed
 	CodeNestingTooDeep      = "BCL0010" // the document nests deeper than MaxNestingDepth
 
 	CodeDuplicateDeclaration = "BCL0100" // two declarations share a name
@@ -32,6 +36,7 @@ const (
 	CodeUnknownField         = "BCL0201" // a field is not declared by the block's schema
 	CodeTypeMismatch         = "BCL0202" // a value does not match its declared type
 	CodeConstraintViolation  = "BCL0203" // a value breaks a schema constraint such as min or pattern
+	CodeUnknownType          = "BCL0204" // a schema, parameter or reference names a type that is not declared
 
 	CodeInvalidExpression = "BCL0300" // an expression does not compile
 	CodeMatchNoCatchAll   = "BCL0301" // a match expression can fall through with no case
@@ -140,15 +145,61 @@ func DiagnosticCode(msg string) string {
 	return code
 }
 
+// codeHints carries help text keyed by diagnostic code, so a diagnostic that
+// sets its code at the emission site (the preferred path) still renders a hint
+// without depending on its message wording.
+var codeHints = map[string]string{
+	CodeInvalidLiteral:       "Check the literal: numbers may use 0x/0o/0b prefixes, _ separators and exponents; durations need a unit such as 5s or 2h; dates must be real calendar dates.",
+	CodeUnknownType:          "Declare the type with `type Name = ...` or `schema Name { ... }`, or correct the spelling.",
+	CodeConstraintViolation:  "Change the value so it satisfies the schema constraint (min/max, length, pattern, enum, composition).",
+	CodeDuplicateDeclaration: "Rename one declaration or remove the duplicate definition.",
+	CodeUnknownReference:     "Define the referenced block/constant/set, import it, or fix the reference path.",
+	CodeCyclicReference:      "Break the cycle: one of these declarations must not depend on the others.",
+	CodeCapabilityRequired:   "Grant the capability in Options, or remove the document's need for it.",
+	CodePolicyRefused:        "List what the document may reach in the Options allowlists, or move the target inside an allowed root.",
+}
+
+// hintForCode returns the help text registered for a diagnostic code.
+func hintForCode(code string) string {
+	return codeHints[code]
+}
+
+// sortDiagnostics orders diagnostics deterministically: by file, position,
+// severity, code and message. Validation walks maps in places, so without
+// this the same document could report the same problems in a different order
+// on every run, which breaks golden tests, CI diffs and explain output.
+func sortDiagnostics(diags []Diagnostic) []Diagnostic {
+	sort.SliceStable(diags, func(i, j int) bool {
+		a, b := diags[i], diags[j]
+		if a.Span.File != b.Span.File {
+			return a.Span.File < b.Span.File
+		}
+		if a.Span.Start.Line != b.Span.Start.Line {
+			return a.Span.Start.Line < b.Span.Start.Line
+		}
+		if a.Span.Start.Column != b.Span.Start.Column {
+			return a.Span.Start.Column < b.Span.Start.Column
+		}
+		if a.Severity != b.Severity {
+			return a.Severity < b.Severity
+		}
+		if a.Code != b.Code {
+			return a.Code < b.Code
+		}
+		return a.Message < b.Message
+	})
+	return diags
+}
+
 // applyDiagnosticCodes fills in the code of every diagnostic that does not carry
-// one. Diagnostics are built in hundreds of places; classifying them once on the
-// way out keeps the codes consistent without threading a code through each site,
-// while still letting a site set its own.
+// one and returns them in deterministic order. New code should set Code at the
+// emission site; substring classification remains only as a fallback for sites
+// that have not been migrated yet.
 func applyDiagnosticCodes(diags []Diagnostic) []Diagnostic {
 	for i := range diags {
 		if diags[i].Code == "" {
 			diags[i].Code, _ = classifyDiagnostic(diags[i].Message)
 		}
 	}
-	return diags
+	return sortDiagnostics(diags)
 }

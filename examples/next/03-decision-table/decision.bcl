@@ -1,0 +1,62 @@
+bcl {
+  version "1.0"
+  strict true
+}
+
+module "credit" {
+  version "1"
+
+  decision_schema "credit_access" {
+    effects [allow, deny]
+    default deny
+    strategy first_match
+  }
+
+  decision_table "credit_access" {
+    default deny
+    hit_policy first
+
+    row "deny-low-score" {
+      priority 20
+      when { applicant.score < 700 }
+      then { decision deny }
+      reason "credit score is below the minimum"
+      reason_code "LOW_SCORE"
+    }
+
+    row "approve-prime" {
+      priority 10
+      when {
+        applicant.age >= 18
+        applicant.score >= 700
+      }
+      then { decision allow }
+      reason "applicant meets the age and credit score thresholds"
+      reason_code "PRIME_APPLICANT"
+    }
+  }
+
+  test "prime applicant is allowed" {
+    decision "credit_access"
+    input {
+      applicant.age 32
+      applicant.score 780
+    }
+    expect {
+      effect allow
+      diagnostics none
+    }
+  }
+
+  test "low score is denied" {
+    decision "credit_access"
+    input {
+      applicant.age 32
+      applicant.score 650
+    }
+    expect {
+      effect deny
+      diagnostics none
+    }
+  }
+}

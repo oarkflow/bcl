@@ -21,6 +21,21 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "version", "--version", "-version":
+		err = runVersion(os.Args[2:], os.Stdout)
+	case "help", "--help", "-h":
+		usage()
+		return
+	case "check":
+		err = runCheck(os.Args[2:], os.Stdout)
+	case "get", "eval":
+		err = runGet(os.Args[2:], os.Stdout)
+	case "convert":
+		err = runConvert(os.Args[2:], os.Stdout)
+	case "codes", "explain-code":
+		err = runCodes(os.Args[2:], os.Stdout)
+	case "init":
+		err = runInit(os.Args[2:], os.Stdout)
 	case "studio":
 		err = runStudio(os.Args[2:])
 	case "project":
@@ -71,6 +86,7 @@ func runFmt(args []string) error {
 	fs := flag.NewFlagSet("fmt", flag.ExitOnError)
 	write := fs.Bool("w", false, "write result to source file")
 	list := fs.Bool("l", false, "list files whose formatting differs")
+	check := fs.Bool("check", false, "exit nonzero and list files whose formatting differs (CI)")
 	indent := fs.Int("indent", 2, "spaces per indent level")
 	tabs := fs.Bool("tabs", false, "indent with tabs")
 	canonical := fs.Bool("canonical", false, "rewrite from the AST (normalizes and sorts declarations, drops comments)")
@@ -86,8 +102,9 @@ func runFmt(args []string) error {
 		return fmt.Errorf("fmt requires at least one file or directory")
 	}
 	configs := map[string]bcl.FormatOptions{}
+	differing := 0
 	for _, path := range paths {
-		src, err := os.ReadFile(path)
+		src, _, err := readSource(path)
 		if err != nil {
 			return err
 		}
@@ -105,10 +122,17 @@ func runFmt(args []string) error {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		switch {
+		case *check:
+			if !bytes.Equal(src, out) {
+				differing++
+				fmt.Fprintln(os.Stdout, path)
+			}
 		case *list:
 			if !bytes.Equal(src, out) {
 				fmt.Fprintln(os.Stdout, path)
 			}
+		case *write && path == "-":
+			return fmt.Errorf("fmt -w cannot write to stdin")
 		case *write:
 			if bytes.Equal(src, out) {
 				continue
@@ -119,6 +143,9 @@ func runFmt(args []string) error {
 		default:
 			os.Stdout.Write(out)
 		}
+	}
+	if *check && differing > 0 {
+		return fmt.Errorf("fmt --check: %d file(s) are not formatted", differing)
 	}
 	return nil
 }
@@ -179,23 +206,52 @@ func formatTargets(args []string) ([]string, error) {
 }
 
 func runLint(args []string) error {
-	doc, err := oneDoc(args)
+	fs := flag.NewFlagSet("lint", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "emit JSON diagnostics")
+	caps := addCapabilityFlags(fs, false, false)
+	fs.Parse(args)
+	caps.capture(fs)
+	doc, err := oneDoc(fs.Args())
 	if err != nil {
 		return err
 	}
-	diags := bcl.Lint(doc, nil)
-	printDiags(diags)
+	opts := &bcl.Options{BaseDir: baseDirFor(fs.Arg(0))}
+	caps.apply(opts)
+	diags := bcl.Lint(doc, opts)
+	if *jsonOut {
+		if err := writeDiagnosticsJSON(os.Stdout, diags); err != nil {
+			return err
+		}
+	} else {
+		printDiags(diags)
+	}
 	return hasErrors(diags)
 }
 
 func runValidate(args []string) error {
 	fs := flag.NewFlagSet("validate", flag.ExitOnError)
 	strict := fs.Bool("strict", false, "enable strict validation")
+	jsonOut := fs.Bool("json", false, "emit JSON diagnostics")
+	// Historical defaults: directory validation allowed env, file validation
+	// did not. The flags make either explicit and overridable.
+	caps := addCapabilityFlags(fs, true, false)
 	fs.Parse(args)
+	caps.capture(fs)
+	emit := func(diags []bcl.Diagnostic) error {
+		if *jsonOut {
+			return writeDiagnosticsJSON(os.Stdout, diags)
+		}
+		printDiags(diags)
+		return nil
+	}
 	if fs.NArg() == 1 && isDir(fs.Arg(0)) {
-		prog, err := bcl.CompileDomainDir(fs.Arg(0), &bcl.Options{Strict: *strict, AllowEnv: true})
+		opts := &bcl.Options{Strict: *strict}
+		caps.apply(opts)
+		prog, err := bcl.CompileDomainDir(fs.Arg(0), opts)
 		if prog != nil {
-			printDiags(prog.Diagnostics)
+			if jerr := emit(prog.Diagnostics); jerr != nil {
+				return jerr
+			}
 		}
 		if err != nil {
 			if prog == nil {
@@ -209,10 +265,16 @@ func runValidate(args []string) error {
 	if err != nil {
 		return err
 	}
-	opts := &bcl.Options{Strict: *strict, ResolveImports: true, ResolveModules: true, BaseDir: filepath.Dir(fs.Arg(0))}
+	opts := &bcl.Options{Strict: *strict, ResolveImports: true, ResolveModules: true, BaseDir: baseDirFor(fs.Arg(0))}
+	caps.apply(opts)
+	if !caps.explicit["allow-env"] {
+		opts.AllowEnv = false // file validation historically denied env
+	}
 	resolved, resolveDiags := bcl.ResolveDocument(doc, opts)
 	diags := append(resolveDiags, bcl.Validate(resolved, opts)...)
-	printDiags(diags)
+	if err := emit(diags); err != nil {
+		return err
+	}
 	return hasErrors(diags)
 }
 
@@ -220,14 +282,37 @@ func runCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ExitOnError)
 	outPath := fs.String("out", "", "output JSON path")
 	profile := fs.String("profile", "", "active profile")
-	allowEnv := fs.Bool("allow-env", false, "allow env functions")
+	caps := addCapabilityFlags(fs, false, false)
 	strict := fs.Bool("strict", false, "enable strict mode")
 	lockfile := fs.String("lockfile", "", "lockfile path")
 	envFiles := multiFlag{}
 	fs.Var(&envFiles, "env-file", "load KEY=VALUE entries from env file")
 	fs.Parse(args)
+	caps.capture(fs)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("compile requires one file or directory")
+	}
+	if fs.Arg(0) == "-" {
+		doc, err := parseSourceArg("-")
+		if err != nil {
+			return err
+		}
+		opts := &bcl.Options{Profile: *profile, Strict: *strict, ResolveImports: true, ResolveModules: true, BaseDir: ".", EnvFiles: envFiles}
+		caps.apply(opts)
+		n, err := bcl.Compile(doc, opts)
+		if err != nil {
+			return err
+		}
+		out, err := json.MarshalIndent(n, "", "  ")
+		if err != nil {
+			return err
+		}
+		out = append(out, '\n')
+		if *outPath != "" {
+			return os.WriteFile(*outPath, out, 0644)
+		}
+		_, err = os.Stdout.Write(out)
+		return err
 	}
 	var n any
 	var err error
@@ -242,7 +327,8 @@ func runCompile(args []string) error {
 		}
 		projectOpts := &bcl.Options{
 			Profile:        *profile,
-			AllowEnv:       *allowEnv,
+			AllowEnv:       *caps.allowEnv,
+			AllowTime:      *caps.allowTime,
 			Strict:         *strict,
 			ResolveImports: true,
 			ResolveModules: true,
@@ -264,9 +350,17 @@ func runCompile(args []string) error {
 	} else if !errors.Is(projectErr, bcl.ErrProjectNotFound) {
 		return projectErr
 	} else if isDir(source) {
-		n, err = bcl.CompileDomainDir(source, &bcl.Options{Profile: *profile, AllowEnv: true, AllowTime: true, Strict: *strict, EnvFiles: envFiles})
+		dirOpts := &bcl.Options{Profile: *profile, AllowEnv: true, AllowTime: true, Strict: *strict, EnvFiles: envFiles}
+		if caps.explicit["allow-env"] {
+			dirOpts.AllowEnv = *caps.allowEnv
+		}
+		if caps.explicit["allow-time"] {
+			dirOpts.AllowTime = *caps.allowTime
+		}
+		n, err = bcl.CompileDomainDir(source, dirOpts)
 	} else {
-		opts := &bcl.Options{Profile: *profile, AllowEnv: *allowEnv, Strict: *strict, ResolveImports: true, ResolveModules: true, EnvFiles: envFiles}
+		opts := &bcl.Options{Profile: *profile, Strict: *strict, ResolveImports: true, ResolveModules: true, EnvFiles: envFiles}
+		caps.apply(opts)
 		if *lockfile != "" {
 			opts.LockfilePath = *lockfile
 		}
@@ -290,11 +384,15 @@ func runCompile(args []string) error {
 func runDomain(args []string) error {
 	fs := flag.NewFlagSet("domain", flag.ExitOnError)
 	outPath := fs.String("out", "", "output JSON path")
+	caps := addCapabilityFlags(fs, true, true)
 	fs.Parse(args)
+	caps.capture(fs)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("domain requires one config directory")
 	}
-	prog, err := bcl.CompileDomainDir(fs.Arg(0), &bcl.Options{AllowEnv: true, AllowTime: true})
+	opts := &bcl.Options{}
+	caps.apply(opts)
+	prog, err := bcl.CompileDomainDir(fs.Arg(0), opts)
 	if prog != nil {
 		printDiags(prog.Diagnostics)
 	}
@@ -316,11 +414,18 @@ func runDomain(args []string) error {
 func runExplain(args []string) error {
 	fs := flag.NewFlagSet("explain", flag.ExitOnError)
 	inputPath := fs.String("input", "", "input JSON path")
+	caps := addCapabilityFlags(fs, true, false)
 	fs.Parse(args)
+	caps.capture(fs)
 	if fs.NArg() != 1 {
-		return fmt.Errorf("explain requires one file")
+		return fmt.Errorf("explain requires one file (or a diagnostic code such as BCL0100)")
 	}
-	result, err := bcl.ExplainFile(fs.Arg(0), &bcl.Options{AllowEnv: true})
+	if isDiagnosticCode(strings.ToUpper(fs.Arg(0))) {
+		return runCodes([]string{fs.Arg(0)}, os.Stdout)
+	}
+	opts := &bcl.Options{}
+	caps.apply(opts)
+	result, err := bcl.ExplainFile(fs.Arg(0), opts)
 	if err != nil {
 		return err
 	}
@@ -345,16 +450,23 @@ func runExplain(args []string) error {
 
 func runSimulate(args []string) error {
 	fs := flag.NewFlagSet("simulate", flag.ExitOnError)
-	inputPath := fs.String("input", "", "input JSON path")
+	inputPath := fs.String("input", "", "input JSON path (required)")
+	caps := addCapabilityFlags(fs, true, false)
 	fs.Parse(args)
+	caps.capture(fs)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("simulate requires one file")
+	}
+	if *inputPath == "" {
+		return fmt.Errorf("simulate requires -input <input.json>")
 	}
 	input, err := bcl.ReadJSONFile(*inputPath)
 	if err != nil {
 		return err
 	}
-	result, err := bcl.SimulateFile(fs.Arg(0), input, &bcl.Options{ResolveImports: true, ResolveModules: true, AllowEnv: true})
+	opts := &bcl.Options{ResolveImports: true, ResolveModules: true}
+	caps.apply(opts)
+	result, err := bcl.SimulateFile(fs.Arg(0), input, opts)
 	if err != nil {
 		return err
 	}
@@ -371,11 +483,15 @@ func runSimulate(args []string) error {
 func runTest(args []string) error {
 	fs := flag.NewFlagSet("test", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "emit JSON test result")
+	caps := addCapabilityFlags(fs, true, true)
 	fs.Parse(args)
+	caps.capture(fs)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("test requires one file")
 	}
-	result, err := bcl.TestFile(fs.Arg(0), &bcl.Options{AllowEnv: true, AllowTime: true})
+	opts := &bcl.Options{}
+	caps.apply(opts)
+	result, err := bcl.TestFile(fs.Arg(0), opts)
 	if *jsonOut {
 		out, jerr := json.MarshalIndent(result, "", "  ")
 		if jerr != nil {
@@ -411,11 +527,15 @@ func runExport(args []string) error {
 	outPath := fs.String("out", "", "output path")
 	fields := fs.String("fields", "", "comma-separated fields to include")
 	redact := fs.String("redact", "", "comma-separated paths to redact")
+	caps := addCapabilityFlags(fs, true, false)
 	fs.Parse(args)
+	caps.capture(fs)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("export requires one file")
 	}
-	n, err := bcl.CompileFile(fs.Arg(0), &bcl.Options{AllowEnv: true, ResolveImports: true, ResolveModules: true})
+	opts := &bcl.Options{ResolveImports: true, ResolveModules: true}
+	caps.apply(opts)
+	n, err := bcl.CompileFile(fs.Arg(0), opts)
 	if err != nil {
 		return err
 	}
@@ -589,9 +709,9 @@ func runModules(args []string) error {
 
 func oneDoc(args []string) (*bcl.Document, error) {
 	if len(args) != 1 {
-		return nil, fmt.Errorf("requires one file")
+		return nil, fmt.Errorf("requires one file (or - for stdin)")
 	}
-	return bcl.ParsePath(args[0])
+	return parseSourceArg(args[0])
 }
 
 func isDir(path string) bool {
@@ -616,5 +736,6 @@ func hasErrors(diags []bcl.Diagnostic) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: bcl <fmt|lint|validate|compile|domain|explain|simulate|test|export|codegen|docs|migrate|modules|project|decision|serve|studio|release> [args]")
+	fmt.Fprintln(os.Stderr, "usage: bcl <version|check|get|eval|convert|codes|init|fmt|lint|validate|compile|domain|explain|simulate|test|export|codegen|docs|migrate|modules|project|decision|serve|studio|release> [args]")
+	fmt.Fprintln(os.Stderr, "capability flags: commands that compile/evaluate accept -allow-env and -allow-time; defaults preserve historical per-command behaviour (see docs/cli.md), pass -allow-env=false to deny")
 }

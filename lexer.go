@@ -2,6 +2,7 @@ package bcl
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -118,7 +119,9 @@ func (l *lexer) next() (token, *Diagnostic) {
 		switch {
 		case r == 0:
 			return token{kind: tokEOF, span: l.spanAt()}, nil
-		case r == ' ' || r == '\t' || r == '\r':
+		case r == ' ' || r == '\t' || r == '\r' || r == '\ufeff':
+			// Whitespace, plus a UTF-8 byte-order mark wherever it appears
+			// (in practice at the start of a file saved by a Windows editor).
 			l.advance()
 		case r == '\n':
 			sp := l.spanAt()
@@ -245,12 +248,20 @@ func (l *lexer) number(start Span) token {
 	if l.peek() == '-' {
 		l.advance()
 	}
+	prev := rune(0)
 	for {
 		r := l.peek()
-		if r == 0 || !(unicode.IsDigit(r) || r == '.' || unicode.IsLetter(r) || r == '-' || r == ':' || r == 'T' || r == 'Z') {
+		// An exponent sign belongs to the number: 1e+10, 1.5E-3.
+		if (r == '+' || r == '-') && (prev == 'e' || prev == 'E') {
+			l.advance()
+			prev = r
+			continue
+		}
+		if r == 0 || !(unicode.IsDigit(r) || r == '.' || r == '_' || unicode.IsLetter(r) || r == '-' || r == ':' || r == 'T' || r == 'Z') {
 			break
 		}
 		l.advance()
+		prev = r
 	}
 	return l.tok(tokNumber, l.src[startOff:l.pos], start)
 }
@@ -262,7 +273,7 @@ func (l *lexer) string(start Span, quote rune) (token, *Diagnostic) {
 		l.advance()
 		i := strings.Index(l.src[l.pos:], `"""`)
 		if i < 0 {
-			return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Message: "unterminated multiline string", Span: start}
+			return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: "unterminated multiline string", Span: start}
 		}
 		text := l.src[l.pos : l.pos+i]
 		for range text {
@@ -277,17 +288,19 @@ func (l *lexer) string(start Span, quote rune) (token, *Diagnostic) {
 	contentStart := l.pos
 	var b strings.Builder
 	decoded := false
+	var firstErr *Diagnostic
 	for {
 		r := l.peek()
 		if r == 0 || r == '\n' {
-			return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Message: "unterminated string", Span: start}
+			return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: "unterminated string", Span: start}
 		}
+		escSpan := l.spanAt()
 		l.advance()
 		if r == quote {
 			if !decoded {
-				return l.tok(tokString, l.src[contentStart:l.pos-1], start), nil
+				return l.tok(tokString, l.src[contentStart:l.pos-1], start), firstErr
 			}
-			return l.tok(tokString, b.String(), start), nil
+			return l.tok(tokString, b.String(), start), firstErr
 		}
 		if r == '\\' {
 			if !decoded && l.pos-1 > contentStart {
@@ -295,15 +308,53 @@ func (l *lexer) string(start Span, quote rune) (token, *Diagnostic) {
 			}
 			decoded = true
 			esc := l.peek()
+			if esc == 0 || esc == '\n' {
+				return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: "unterminated string", Span: start}
+			}
 			l.advance()
 			switch esc {
 			case 'n':
 				b.WriteByte('\n')
 			case 't':
 				b.WriteByte('\t')
-			case '"', '\'', '\\':
+			case 'r':
+				b.WriteByte('\r')
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'v':
+				b.WriteByte('\v')
+			case '0':
+				b.WriteByte(0)
+			case '"', '\'', '\\', '/':
 				b.WriteRune(esc)
+			case 'x', 'u', 'U':
+				n := map[rune]int{'x': 2, 'u': 4, 'U': 8}[esc]
+				digits := ""
+				for i := 0; i < n; i++ {
+					d := l.peek()
+					if !isHexDigit(d) {
+						break
+					}
+					digits += string(d)
+					l.advance()
+				}
+				v, err := strconv.ParseInt(digits, 16, 32)
+				if len(digits) != n || err != nil || v > unicode.MaxRune || (v >= 0xD800 && v <= 0xDFFF) {
+					if firstErr == nil {
+						firstErr = &Diagnostic{Severity: "error", Code: CodeInvalidLiteral, Message: fmt.Sprintf("invalid escape sequence \\%c%s in string", esc, digits), Span: escSpan}
+					}
+					b.WriteRune(unicode.ReplacementChar)
+				} else {
+					b.WriteRune(rune(v))
+				}
 			default:
+				if firstErr == nil {
+					firstErr = &Diagnostic{Severity: "error", Code: CodeInvalidLiteral, Message: fmt.Sprintf("invalid escape sequence \\%c in string", esc), Span: escSpan}
+				}
+				// Keep the character itself so error recovery still yields a
+				// usable token; the diagnostic above is what callers act on.
 				b.WriteRune(esc)
 			}
 			continue
@@ -314,13 +365,17 @@ func (l *lexer) string(start Span, quote rune) (token, *Diagnostic) {
 	}
 }
 
+func isHexDigit(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'
+}
+
 func (l *lexer) rawString(start Span) (token, *Diagnostic) {
 	l.advance()
 	contentStart := l.pos
 	for {
 		r := l.peek()
 		if r == 0 {
-			return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Message: "unterminated raw string", Span: start}
+			return token{kind: tokString, span: start}, &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: "unterminated raw string", Span: start}
 		}
 		l.advance()
 		if r == '`' {
@@ -345,12 +400,12 @@ func (l *lexer) heredoc(start Span) (token, *Diagnostic) {
 	}
 	end := marker.String()
 	if end == "" {
-		return token{kind: tokHeredoc, span: start}, &Diagnostic{Severity: "error", Message: "missing heredoc marker", Span: start}
+		return token{kind: tokHeredoc, span: start}, &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: "missing heredoc marker", Span: start}
 	}
 	search := "\n" + end
 	i := strings.Index(l.src[l.pos:], search)
 	if i < 0 {
-		return token{kind: tokHeredoc, span: start}, &Diagnostic{Severity: "error", Message: fmt.Sprintf("unterminated heredoc %q", end), Span: start}
+		return token{kind: tokHeredoc, span: start}, &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: fmt.Sprintf("unterminated heredoc %q", end), Span: start}
 	}
 	text := l.src[l.pos : l.pos+i]
 	for range text {
@@ -375,7 +430,7 @@ func (l *lexer) skipBlockComment() *Diagnostic {
 	l.advance()
 	for {
 		if l.peek() == 0 {
-			return &Diagnostic{Severity: "error", Message: "unterminated block comment", Span: start}
+			return &Diagnostic{Severity: "error", Code: CodeUnterminatedLiteral, Message: "unterminated block comment", Span: start}
 		}
 		if l.peek() == '*' && l.peekN(1) == '/' {
 			l.advance()

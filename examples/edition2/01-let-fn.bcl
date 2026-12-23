@@ -1,0 +1,25 @@
+bcl { edition 2 strict true }
+
+fn worker_count(cpu int, memory_gb float) int =>
+clamp(cpu * 2, 2, 64)
+
+fn double(n) { return n * 2 }
+
+let regions = ["kathmandu", "pokhara", "biratnagar"]
+let server_cfg = { host "example.com" port 8443 }
+let { host, port } = server_cfg
+
+app "billing" {
+  server {
+    host host
+    port port
+    workers worker_count(8, 16.0)
+    doubled double(21)
+    first_region first(regions)
+  }
+}
+
+test "let and fn" {
+  assert app.server.workers == 16
+  assert app.server.doubled == 42
+}

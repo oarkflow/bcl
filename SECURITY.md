@@ -4,7 +4,13 @@
 
 Report suspected vulnerabilities privately to the maintainers rather than in a
 public issue. Include a document or program that reproduces the problem and the
-version or commit you tested.
+version or commit you tested (`bcl --version`).
+
+## Supported versions
+
+Until the first tagged release, only the latest `main` is supported. After
+that, the latest minor release receives security fixes; see
+[CHANGELOG.md](CHANGELOG.md).
 
 ## The trust boundary
 

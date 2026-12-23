@@ -49,7 +49,7 @@ func formatDiagnostic(b *strings.Builder, d Diagnostic, contextLines int, cache 
 		fmt.Fprintf(b, "%s: %s\n", severity, d.Message)
 	}
 	if d.Span.Start.Line <= 0 {
-		if hint := diagnosticHint(d.Message); hint != "" {
+		if hint := diagnosticHintFor(d); hint != "" {
 			fmt.Fprintf(b, "help: %s\n", hint)
 		}
 		return
@@ -63,7 +63,7 @@ func formatDiagnostic(b *strings.Builder, d Diagnostic, contextLines int, cache 
 	if len(source) > 0 {
 		writeSourceExcerpt(b, source, d.Span, contextLines)
 	}
-	if hint := diagnosticHint(d.Message); hint != "" {
+	if hint := diagnosticHintFor(d); hint != "" {
 		fmt.Fprintf(b, "help: %s\n", hint)
 	}
 }
@@ -127,4 +127,13 @@ func writeSourceExcerpt(b *strings.Builder, source []byte, sp Span, contextLines
 func diagnosticHint(msg string) string {
 	_, hint := classifyDiagnostic(msg)
 	return hint
+}
+
+// diagnosticHintFor prefers the hint registered for the diagnostic's code;
+// message classification is only a fallback for uncoded diagnostics.
+func diagnosticHintFor(d Diagnostic) string {
+	if hint := hintForCode(d.Code); hint != "" {
+		return hint
+	}
+	return diagnosticHint(d.Message)
 }

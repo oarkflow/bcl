@@ -1,0 +1,87 @@
+# BCL edition-2 core grammar (proposed) — see roadmap §11
+
+Document        = { Declaration } ;
+Declaration     = Annotation* ( Import | Package | TypeDecl | SchemaDecl
+                  | ConstDecl | LetDecl | FnDecl | ParamDecl | Block
+                  | Assignment | DecisionDecl | OverlayDecl | TestDecl
+                  | AssertDecl | ForDecl | WhenDecl ) ;
+
+Import          = "import" String [ "as" Ident ] ;
+Annotation      = "@" Ident [ "(" [ Arg { "," Arg } ] ")" ] ;
+ConstDecl       = "const" Ident [ TypeExpr ] "=" Expr ;
+LetDecl         = "let" ( Ident | Destructure ) [ TypeExpr ] "=" Expr ;
+FnDecl          = "fn" Ident "(" [ Param { "," Param } ] ")" [ TypeExpr ]
+                  ( "=>" Expr | BlockBody ) ;
+Param           = Ident TypeExpr [ "=" Expr ] ;
+
+Block           = Ident { Label } "{" { Declaration } "}" ;
+Label           = String | Ident | Number ;
+Assignment      = Path [ "=" | ":" ] Expr ;
+Path            = Ident { "." Ident } ;
+
+SchemaDecl      = "schema" Ident [ "extends" Ident { "," Ident } ]
+                  [ "version" Number ] "{" { SchemaMember } "}" ;
+SchemaMember    = Annotation* ( Field | Check | Derived | Migrate ) ;
+Field           = [ "required" | "optional" ] Ident TypeExpr { Clause } ;
+Check           = "check" Expr [ "message" String ] ;
+Derived         = "derived" Ident TypeExpr "=" Expr ;
+
+TypeDecl        = "type" Ident [ "<" Ident { "," Ident } ">" ] "="
+                  ( TypeExpr | UnionType | ObjectType ) ;
+TypeExpr        = UnionType ;
+UnionType       = IntersectionType { "|" IntersectionType } ;
+IntersectionType= PostfixType { "&" PostfixType } ;
+PostfixType     = PrimaryType [ "?" ] [ "where" Expr ] ;
+PrimaryType     = Ident [ "<" TypeExpr { "," TypeExpr } ">" ]
+                | "list" "<" TypeExpr ">" | "set" "<" TypeExpr ">"
+                | "map" "<" TypeExpr "," TypeExpr ">"
+                | "tuple" "<" TypeExpr { "," TypeExpr } ">"
+                | "enum" "[" Literal { "," Literal } "]"
+                | Literal | "(" TypeExpr ")" ;
+
+Expr            = PipeExpr ;
+PipeExpr        = TernaryExpr { "|>" CallExpr } ;
+TernaryExpr     = OrExpr [ "?" Expr ":" Expr ] ;
+OrExpr          = AndExpr { ("||" | "or") AndExpr } ;
+AndExpr         = Comparison { ("&&" | "and") Comparison } ;
+Comparison      = RangeExpr [ CompOp RangeExpr
+                  | "between" RangeExpr "and" RangeExpr
+                  | "in" RangeExpr | "not" "in" RangeExpr
+                  | "like" RangeExpr | "ilike" RangeExpr
+                  | "matches" RangeExpr
+                  | "has_any" RangeExpr | "has_all" RangeExpr
+                  | "is" [ "not" ] ( "null" | "empty" | "true" | "false" | RangeExpr )
+                  | "exists" | "empty" ] ;
+RangeExpr       = Additive [ (".." | "..<") Additive ] ;
+Additive        = Multiplicative { ("+" | "-") Multiplicative } ;
+Multiplicative  = Unary { ("*" | "/" | "%") Unary } ;
+Unary           = [ "!" | "not" | "-" ] Postfix ;
+Postfix         = Primary { "." Ident | "?." Ident
+                  | "[" Expr "]" | "?[" Expr "]" | "(" [ Args ] ")" } ;
+Primary         = Literal | Ident | Path | "(" Expr ")"
+                | ListLit | ObjectLit | SetLit | Comprehension
+                | MatchExpr | Lambda | TemplateString
+                | "secret" String | "env" "." Ident "(" Args ")" ;
+
+Comprehension   = "[" "for" Ident [ "," Ident ] "in" Expr
+                  [ "if" Expr ] "=>" Expr "]"
+                | "{" "for" Ident "," Ident "in" Expr
+                  [ "if" Expr ] "=>" Expr Expr "}" ;
+MatchExpr       = "match" Expr "{" { "case" Pattern [ "if" Expr ] "=>" Expr } "}" ;
+Lambda          = Ident "=>" Expr
+                | "(" [ Param { "," Param } ] ")" "=>" Expr ;
+Pattern         = "_" | "NULL" | "MISSING" | Literal
+                | Ident [ ":" TypeExpr ] | Pattern "as" Ident
+                | "not" Pattern | Pattern "|" Pattern
+                | "{" [ PatternField { "," PatternField } ] [ "," "..." Ident ] "}"
+                | "[" [ Pattern { "," Pattern } ] [ "," "..." Ident ] "]"
+                | ("SOME" | "ANY" | "ALL" | "EXISTS") "(" Pattern ")" ;
+
+DecisionDecl    = ("policy" | "rule_set" | "decision_table" | "scorecard"
+                  | "ranking") String "{" { Declaration } "}" ;
+OverlayDecl     = "overlay" Ident [ "extends" Ident { "," Ident } ]
+                  "{" { Declaration } "}" ;
+ForDecl         = "for" Ident [ "," Ident ] "in" Expr "{" { Declaration } "}" ;
+WhenDecl        = "when" Expr "{" { Declaration } "}"
+                  [ "else" "{" { Declaration } "}" ] ;
+AssertDecl      = "assert" Expr [ "message" String ] ;

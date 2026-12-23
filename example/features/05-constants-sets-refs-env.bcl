@@ -32,6 +32,14 @@ policy "constants-and-sets" {
   }
 }
 
+role "viewer" {
+  permissions ["read"]
+}
+
+role "editor" {
+  permissions ["read", "write"]
+}
+
 role "team-lead" {
   inherits {
     ref role.viewer

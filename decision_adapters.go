@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,6 +34,90 @@ type DecisionRecordIterator interface {
 	Next(ctx context.Context) (DecisionCandidate, bool, error)
 	Close() error
 }
+
+// Dataset caps. A document may lower them via source config
+// (max_bytes/max_response_bytes, max_records) but never raise them above the
+// hard maxima, so a hostile or broken endpoint cannot exhaust memory.
+const (
+	DefaultDatasetMaxBytes   = 16 << 20 // 16 MiB
+	HardDatasetMaxBytes      = 64 << 20 // 64 MiB
+	DefaultDatasetMaxRecords = 100_000
+	HardDatasetMaxRecords    = 1_000_000
+)
+
+func datasetByteCap(source DatasetSource) int64 {
+	capBytes := int64(DefaultDatasetMaxBytes)
+	for _, key := range []string{"max_bytes", "max_response_bytes"} {
+		if n := intValue(source.Config[key]); n > 0 && n < capBytes {
+			capBytes = n
+		}
+	}
+	return capBytes
+}
+
+func datasetRecordCap(source DatasetSource) int {
+	capRecords := DefaultDatasetMaxRecords
+	if n := intValue(source.Config["max_records"]); n > 0 && n < int64(capRecords) {
+		capRecords = int(n)
+	}
+	return capRecords
+}
+
+// cappedReader errors once more than limit bytes have been read, instead of
+// silently truncating the payload.
+type cappedReader struct {
+	r     io.Reader
+	left  int64
+	limit int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		// Distinguish an exactly-at-cap EOF from overflow.
+		var probe [1]byte
+		n, err := c.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("dataset response exceeds %d byte cap", c.limit)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
+type cappedCloseReader struct {
+	io.Reader
+	io.Closer
+}
+
+func capDatasetBytes(r closeReader, source DatasetSource) closeReader {
+	limit := datasetByteCap(source)
+	return &cappedCloseReader{Reader: &cappedReader{r: r, left: limit, limit: limit}, Closer: r}
+}
+
+type cappedRecordIterator struct {
+	inner DecisionRecordIterator
+	limit int
+	seen  int
+}
+
+func (it *cappedRecordIterator) Next(ctx context.Context) (DecisionCandidate, bool, error) {
+	record, ok, err := it.inner.Next(ctx)
+	if err != nil || !ok {
+		return record, ok, err
+	}
+	it.seen++
+	if it.seen > it.limit {
+		return DecisionCandidate{}, false, fmt.Errorf("dataset exceeds %d record cap", it.limit)
+	}
+	return record, true, nil
+}
+
+func (it *cappedRecordIterator) Close() error { return it.inner.Close() }
 
 var decisionDatasetAdapters = struct {
 	sync.RWMutex
@@ -65,6 +150,9 @@ func RegisterDecisionDatasetAdapter(kind string, adapter DecisionDatasetAdapter)
 }
 
 func OpenDecisionDataset(ctx context.Context, program *DecisionProgram, datasetID string, opts *Options) (DecisionRecordIterator, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if program == nil {
 		return nil, fmt.Errorf("nil decision program")
 	}
@@ -73,7 +161,7 @@ func OpenDecisionDataset(ctx context.Context, program *DecisionProgram, datasetI
 		return nil, fmt.Errorf("unknown dataset %q", datasetID)
 	}
 	if dataset.Source.Adapter == "" || strings.EqualFold(dataset.Source.Adapter, "inline") {
-		return &sliceDecisionIterator{records: dataset.Records}, nil
+		return &cappedRecordIterator{inner: &sliceDecisionIterator{records: dataset.Records}, limit: datasetRecordCap(dataset.Source)}, nil
 	}
 	if !datasetAdapterAllowed(dataset.Source.Adapter, opts) {
 		return nil, fmt.Errorf("dataset adapter %q is not allowed", dataset.Source.Adapter)
@@ -82,7 +170,11 @@ func OpenDecisionDataset(ctx context.Context, program *DecisionProgram, datasetI
 	if !ok {
 		return nil, fmt.Errorf("unknown dataset adapter %q", dataset.Source.Adapter)
 	}
-	return adapter.OpenDataset(ctx, dataset.Source, opts)
+	iterator, err := adapter.OpenDataset(ctx, dataset.Source, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &cappedRecordIterator{inner: iterator, limit: datasetRecordCap(dataset.Source)}, nil
 }
 
 func decisionDatasetAdapterFor(kind string, opts *Options) (DecisionDatasetAdapter, bool) {
@@ -118,8 +210,10 @@ type sliceDecisionIterator struct {
 }
 
 func (it *sliceDecisionIterator) Next(ctx context.Context) (DecisionCandidate, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return DecisionCandidate{}, false, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return DecisionCandidate{}, false, err
+		}
 	}
 	if it.idx >= len(it.records) {
 		return DecisionCandidate{}, false, nil
@@ -172,7 +266,7 @@ func openHTTPDecisionDataset(ctx context.Context, source DatasetSource, opts *Op
 		return nil, fmt.Errorf("http dataset source requires url")
 	}
 	method := strings.ToUpper(firstNonEmpty(scalarString(source.Config["method"]), "GET"))
-	if err := validateHTTPDatasetPolicy(url, method, opts); err != nil {
+	if err := validateHTTPDatasetURL(ctx, url, method, opts); err != nil {
 		return nil, err
 	}
 	var body io.Reader
@@ -191,9 +285,13 @@ func openHTTPDecisionDataset(ctx context.Context, source DatasetSource, opts *Op
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range stringMap(source.Config["headers"]) {
+		switch http.CanonicalHeaderKey(k) {
+		case "Host", "Content-Length", "Connection", "Transfer-Encoding", "Keep-Alive", "Proxy-Authorization":
+			continue // managed/hop-by-hop headers are not document-controlled
+		}
 		req.Header.Set(k, v)
 	}
-	client := externalHTTPClient(opts, durationValue(source.Config["timeout"]))
+	client := datasetHTTPClient(opts, durationValue(source.Config["timeout"]), method)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -203,19 +301,20 @@ func openHTTPDecisionDataset(ctx context.Context, source DatasetSource, opts *Op
 		return nil, fmt.Errorf("http dataset source returned %s", resp.Status)
 	}
 	format := strings.ToLower(firstNonEmpty(scalarString(source.Config["format"]), "json"))
+	cappedBody := capDatasetBytes(resp.Body, source)
 	if responsePath := scalarString(firstNonNil(source.Config["response_path"], source.Config["records_path"])); responsePath != "" {
 		defer resp.Body.Close()
 		var payload any
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		if err := json.NewDecoder(cappedBody).Decode(&payload); err != nil {
 			return nil, err
 		}
 		return &sliceDecisionIterator{records: candidatesFromAny(lookupAny(payload, responsePath), source)}, nil
 	}
 	switch format {
 	case "jsonl", "ndjson":
-		return newJSONLDecisionIterator(resp.Body, source), nil
+		return newJSONLDecisionIterator(cappedBody, source), nil
 	case "json", "":
-		return newJSONDecisionIterator(resp.Body, source)
+		return newJSONDecisionIterator(cappedBody, source)
 	default:
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("unsupported http dataset format %q", format)
@@ -325,6 +424,14 @@ func datasetAdapterAllowed(adapter string, opts *Options) bool {
 }
 
 func validateHTTPDatasetPolicy(rawURL, method string, opts *Options) error {
+	return validateHTTPDatasetURL(context.Background(), rawURL, method, opts)
+}
+
+// validateHTTPDatasetURL enforces the embedder allowlist. An explicitly listed
+// host is trusted as named (including 127.0.0.1 for local services); the "*"
+// wildcard allows any public host but never loopback, private, link-local,
+// multicast or unspecified addresses, nor localhost names.
+func validateHTTPDatasetURL(ctx context.Context, rawURL, method string, opts *Options) error {
 	if opts != nil && len(opts.AllowedHTTPMethods) > 0 {
 		allowed := false
 		for _, candidate := range opts.AllowedHTTPMethods {
@@ -346,14 +453,128 @@ func validateHTTPDatasetPolicy(rawURL, method string, opts *Options) error {
 	if err != nil {
 		return err
 	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("http dataset url scheme %q is not allowed", parsed.Scheme)
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("http dataset url must not contain credentials")
+	}
 	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return fmt.Errorf("http dataset url requires a host")
+	}
+	wildcard := false
 	for _, allowed := range opts.AllowedHTTPHosts {
 		allowed = strings.TrimSpace(allowed)
-		if allowed == "*" || strings.EqualFold(allowed, host) {
-			return nil
+		if allowed == "*" {
+			wildcard = true
+			continue
+		}
+		if strings.EqualFold(allowed, host) {
+			return nil // explicitly named host is trusted
 		}
 	}
-	return fmt.Errorf("http dataset host %q is not allowed; add it to Options.AllowedHTTPHosts", host)
+	if !wildcard {
+		return fmt.Errorf("http dataset host %q is not allowed; add it to Options.AllowedHTTPHosts", host)
+	}
+	return checkPublicHost(ctx, host)
+}
+
+func isPrivateOrReservedIP(ip net.IP) bool {
+	return ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast()
+}
+
+func checkPublicHost(ctx context.Context, host string) error {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return fmt.Errorf("http dataset host %q is local and not allowed under wildcard allowlist; name it explicitly in Options.AllowedHTTPHosts to permit it", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateOrReservedIP(ip) {
+			return fmt.Errorf("http dataset host %q is a private/reserved address and not allowed under wildcard allowlist; name it explicitly in Options.AllowedHTTPHosts to permit it", host)
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("http dataset host %q: %w", host, err)
+	}
+	for _, addr := range ips {
+		if isPrivateOrReservedIP(addr.IP) {
+			return fmt.Errorf("http dataset host %q resolves to private/reserved address %s and is not allowed under wildcard allowlist", host, addr.IP)
+		}
+	}
+	return nil
+}
+
+// datasetHTTPClient returns a client that revalidates every redirect target
+// against the same policy and, for the default transport, validates the
+// resolved IP at dial time so DNS rebinding cannot swap in a private address
+// after validation. A caller-supplied client keeps its transport (dial-level
+// rebinding protection is then the caller's responsibility) but still gets
+// redirect revalidation.
+func datasetHTTPClient(opts *Options, configured time.Duration, method string) *http.Client {
+	base := externalHTTPClient(opts, configured)
+	client := *base
+	previous := base.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("http dataset: too many redirects")
+		}
+		if err := validateHTTPDatasetURL(req.Context(), req.URL.String(), req.Method, opts); err != nil {
+			return err
+		}
+		if previous != nil {
+			return previous(req, via)
+		}
+		return nil
+	}
+	if opts == nil || opts.HTTPClient == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			explicit := false
+			wildcard := false
+			if opts != nil {
+				for _, allowed := range opts.AllowedHTTPHosts {
+					allowed = strings.TrimSpace(allowed)
+					if allowed == "*" {
+						wildcard = true
+					} else if strings.EqualFold(allowed, host) {
+						explicit = true
+					}
+				}
+			}
+			if explicit || !wildcard {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, resolved := range ips {
+				if isPrivateOrReservedIP(resolved.IP) {
+					return nil, fmt.Errorf("http dataset host %q resolves to private/reserved address %s", host, resolved.IP)
+				}
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("http dataset host %q did not resolve", host)
+			}
+			return nil, lastErr
+		}
+		client.Transport = transport
+	}
+	return &client
 }
 
 type closeReader interface {
@@ -398,8 +619,10 @@ func newJSONDecisionIterator(r closeReader, source DatasetSource) (DecisionRecor
 }
 
 func (it *jsonArrayDecisionIterator) Next(ctx context.Context) (DecisionCandidate, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return DecisionCandidate{}, false, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return DecisionCandidate{}, false, err
+		}
 	}
 	if it.done || !it.dec.More() {
 		it.done = true
@@ -432,8 +655,10 @@ func newJSONLDecisionIterator(r closeReader, source DatasetSource) DecisionRecor
 }
 
 func (it *jsonlDecisionIterator) Next(ctx context.Context) (DecisionCandidate, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return DecisionCandidate{}, false, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return DecisionCandidate{}, false, err
+		}
 	}
 	for it.scanner.Scan() {
 		line := bytes.TrimSpace(it.scanner.Bytes())
@@ -472,8 +697,10 @@ func newCSVDecisionIterator(r closeReader, source DatasetSource) (DecisionRecord
 }
 
 func (it *csvDecisionIterator) Next(ctx context.Context) (DecisionCandidate, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return DecisionCandidate{}, false, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return DecisionCandidate{}, false, err
+		}
 	}
 	row, err := it.reader.Read()
 	if err == io.EOF {

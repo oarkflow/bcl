@@ -41,6 +41,11 @@ type server struct {
 	owners map[string]string
 	// pending holds debounce timers so a burst of keystrokes analyzes once.
 	pending map[string]*time.Timer
+	// shutdown records a proper shutdown request; exit uses it to choose the
+	// process status (0 after shutdown, 1 without, per the LSP spec).
+	shutdown bool
+	exited   bool
+	exitCode int
 }
 
 // initMaps makes a directly-constructed server usable. Callers hold s.mu.
@@ -106,10 +111,42 @@ type rangeLSP struct {
 	End   position `json:"end"`
 }
 
+// version is stamped by release builds with -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
+
+func serverVersion() string {
+	if version != "dev" && version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
 func main() {
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--version", "-version", "version":
+			fmt.Printf("bcl-lsp %s\n", serverVersion())
+			return
+		case "--stdio":
+			// The only transport; accepted explicitly for editor configs.
+		case "--help", "-h", "help":
+			fmt.Fprintln(os.Stderr, "usage: bcl-lsp [--stdio] [--version]")
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "bcl-lsp: unknown argument %q\nusage: bcl-lsp [--stdio] [--version]\n", arg)
+			os.Exit(2)
+		}
+	}
 	s := newServer(os.Stdin, os.Stdout)
 	if err := s.serve(); err != nil && err != io.EOF {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if s.exited {
+		os.Exit(s.exitCode)
 	}
 }
 
@@ -129,6 +166,9 @@ func (s *server) serve() error {
 			continue
 		}
 		s.handle(msg)
+		if s.exited {
+			return nil
+		}
 	}
 }
 
@@ -181,6 +221,7 @@ func (s *server) handleMessage(msg rpcMessage) {
 				"foldingRangeProvider":            true,
 				"documentLinkProvider":            map[string]any{"resolveProvider": false},
 				"codeActionProvider":              true,
+				"signatureHelpProvider":           map[string]any{"triggerCharacters": []string{"(", ","}, "retriggerCharacters": []string{","}},
 				"semanticTokensProvider": map[string]any{
 					"legend": map[string]any{
 						"tokenTypes":     semanticTokenTypes,
@@ -189,14 +230,20 @@ func (s *server) handleMessage(msg rpcMessage) {
 					"full": true,
 				},
 			},
-			"serverInfo": map[string]any{"name": "bcl-lsp"},
+			"serverInfo": map[string]any{"name": "bcl-lsp", "version": serverVersion()},
 		})
 	case "initialized":
 		s.indexWorkspace()
 	case "shutdown":
+		s.shutdown = true
 		s.respond(msg.ID, nil)
 	case "exit":
-		os.Exit(0)
+		s.exited = true
+		if s.shutdown {
+			s.exitCode = 0
+		} else {
+			s.exitCode = 1
+		}
 	case "textDocument/didOpen":
 		var p struct {
 			TextDocument struct {
@@ -221,6 +268,19 @@ func (s *server) handleMessage(msg rpcMessage) {
 		}
 		s.storeFile(p.TextDocument.URI, text)
 		s.scheduleAnalysis(p.TextDocument.URI)
+	case "textDocument/didClose":
+		var p struct {
+			TextDocument textDocumentIdentifier `json:"textDocument"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		s.closeFile(p.TextDocument.URI)
+	case "textDocument/signatureHelp":
+		var p struct {
+			TextDocument textDocumentIdentifier `json:"textDocument"`
+			Position     position               `json:"position"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		s.respond(msg.ID, s.signatureHelp(p.TextDocument.URI, p.Position))
 	case "textDocument/didSave":
 		var p struct {
 			TextDocument textDocumentIdentifier `json:"textDocument"`

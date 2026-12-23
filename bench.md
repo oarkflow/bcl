@@ -5,7 +5,7 @@ Benchmarks live in [benchmark_test.go](benchmark_test.go).
 Command used:
 
 ```bash
-GOCACHE=/private/tmp/bcl-gocache GOMODCACHE=/private/tmp/bcl-gomodcache go test -run '^$' -bench . -benchmem -count=3
+go test -run '^$' -bench . -benchmem -count=3
 ```
 
 Or run the repository helper:
@@ -110,3 +110,10 @@ BCL syntax remains useful for human-authored configuration and policy.
 - `EvalOptions` is still heap-allocated via `&c.evalOpts` escape; a value receiver or passing by value could eliminate the pointer allocation.
 - Lexer token pooling could be refined for zero-alloc scan paths in hot parse loops.
 - AST node pooling would reduce GC pressure for repeated parse/compile cycles.
+
+## Reproducing
+
+Run `make bench` from a checkout. Numbers above are from the machine named in
+this file and are not a general ranking; re-measure on your hardware with exact
+versions before quoting them. Allocation budgets (`-benchmem`) matter as much
+as ns/op for the compile and decision hot paths.

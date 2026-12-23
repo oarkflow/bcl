@@ -18,7 +18,7 @@ endif
 VSCODE_EXTENSIONS_DIR ?= $(HOME)/.vscode/extensions
 VSCODE_EXTENSION_LINK := $(VSCODE_EXTENSIONS_DIR)/$(EXT_ID)
 
-.PHONY: vscode-extension vscode-extension-deps vscode-extension-lsp vscode-extension-install vscode-extension-reload install-extension reload-vscode bench clean-extension-bin
+.PHONY: test vet check build vscode-extension vscode-extension-deps vscode-extension-lsp vscode-extension-install vscode-extension-reload install-extension reload-vscode bench clean-extension-bin
 
 vscode-extension: vscode-extension-deps vscode-extension-lsp
 	cd $(EXT_DIR) && npm run compile
@@ -54,7 +54,22 @@ install-extension: vscode-extension-install vscode-extension-reload
 reload-vscode: vscode-extension-reload
 
 bench:
-	GOCACHE=/private/tmp/bcl-gocache GOMODCACHE=/private/tmp/bcl-gomodcache go test -run '^$$' -bench . -benchmem -count=1
+	go test -run '^$$' -bench . -benchmem -count=1
 
 clean-extension-bin:
 	rm -rf $(EXT_DIR)/bin
+
+test:
+	go test -count=1 ./...
+
+vet:
+	go vet ./...
+
+check: vet test
+	go run ./cmd/bcl fmt --check examples/next
+	go run ./cmd/bcl check examples/next
+
+build:
+	mkdir -p bin
+	go build -o bin/bcl ./cmd/bcl
+	go build -o bin/bcl-lsp ./cmd/bcl-lsp

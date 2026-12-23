@@ -1,48 +1,34 @@
 {
   "name": "bcl-vscode",
-  "displayName": "BCL Language Support",
-  "description": "Syntax highlighting, IntelliSense, diagnostics, navigation, formatting, and LSP support for BCL.",
+  "displayName": "BCL",
+  "description": "Language support for BCL configuration and decision files",
   "version": "0.1.0",
   "publisher": "oarkflow",
-  "engines": {
-    "vscode": "^1.90.0"
-  },
-  "categories": [
-    "Programming Languages"
-  ],
-  "activationEvents": [
-    "onLanguage:bcl",
-    "onCommand:bcl.restartLanguageServer",
-    "onCommand:bcl.showLanguageServerLog",
-    "onCommand:bcl.formatFile",
-    "onCommand:bcl.formatSection",
-    "onCommand:bcl.formatFolder",
-    "onCommand:bcl.showRecentSymbols",
-    "onCommand:bcl.validateWorkspace",
-    "onCommand:bcl.compileCurrentFile",
-    "onCommand:bcl.explainCurrentFile",
-    "onCommand:bcl.condition.routeCoverage",
-    "onCommand:bcl.condition.lifecyclePlayground",
-    "onCommand:bcl.condition.compactState"
-  ],
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages", "Snippets", "Linters", "Formatters"],
+  "activationEvents": ["onLanguage:bcl"],
   "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  },
   "contributes": {
     "languages": [
       {
         "id": "bcl",
-        "aliases": [
-          "BCL",
-          "bcl",
-          "BCL Schema"
-        ],
-        "extensions": [
-          ".bcl",
-          ".schema"
-        ],
-        "filenamePatterns": [
-          "*.bcl",
-          "*.schema"
-        ],
+        "aliases": ["BCL", "bcl"],
+        "extensions": [".bcl", ".schema"],
+        "filenamePatterns": ["*.bcl", "*.schema", "bcl.project", ".bclfmt"],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -54,160 +40,33 @@
       }
     ],
     "snippets": [
-      {
-        "language": "bcl",
-        "path": "./snippets/bcl.json"
-      }
+      { "language": "bcl", "path": "./snippets/bcl.json" }
     ],
     "commands": [
-      {
-        "command": "bcl.restartLanguageServer",
-        "title": "BCL: Restart Language Server"
-      },
-      {
-        "command": "bcl.showLanguageServerLog",
-        "title": "BCL: Show Language Server Log"
-      },
-      {
-        "command": "bcl.formatFile",
-        "title": "BCL: Format File",
-        "category": "BCL"
-      },
-      {
-        "command": "bcl.formatSection",
-        "title": "BCL: Format Section",
-        "category": "BCL"
-      },
-      {
-        "command": "bcl.formatFolder",
-        "title": "BCL: Format Folder",
-        "category": "BCL"
-      },
-      {
-        "command": "bcl.showRecentSymbols",
-        "title": "BCL: Show Recent Symbols"
-      },
-      {
-        "command": "bcl.validateWorkspace",
-        "title": "BCL: Validate Workspace"
-      },
-      {
-        "command": "bcl.compileCurrentFile",
-        "title": "BCL: Compile Current File"
-      },
-      {
-        "command": "bcl.explainCurrentFile",
-        "title": "BCL: Explain Current File"
-      },
-      {
-        "command": "bcl.condition.routeCoverage",
-        "title": "Condition: Route Coverage"
-      },
-      {
-        "command": "bcl.condition.lifecyclePlayground",
-        "title": "Condition: Lifecycle Playground"
-      },
-      {
-        "command": "bcl.condition.compactState",
-        "title": "Condition: Compact State"
-      }
+      { "command": "bcl.check", "title": "BCL: Check Current File" },
+      { "command": "bcl.formatCheck", "title": "BCL: Format Check Current File" },
+      { "command": "bcl.restartServer", "title": "BCL: Restart Language Server" }
     ],
     "configuration": {
       "title": "BCL",
       "properties": {
-        "bcl.languageServer.path": {
+        "bcl.serverPath": {
           "type": "string",
           "default": "",
-          "description": "Path to a bcl-lsp binary. When empty, the extension uses its bundled binary or falls back to go run ./cmd/bcl-lsp in a BCL repository."
+          "description": "Path to bcl-lsp. Empty uses the bundled binary, then PATH."
         },
-        "bcl.cli.path": {
+        "bcl.cliPath": {
           "type": "string",
-          "default": "bcl",
-          "description": "Path to the BCL CLI used by compile, validate, and explain commands. When left as \"bcl\", the extension prefers its own bundled binary and then PATH."
+          "default": "",
+          "description": "Path to the bcl CLI. Empty uses the bundled binary, then PATH."
         },
         "bcl.trace.server": {
           "type": "string",
-          "enum": [
-            "off",
-            "messages",
-            "verbose"
-          ],
+          "enum": ["off", "messages", "verbose"],
           "default": "off",
           "description": "Trace communication with the BCL language server."
-        },
-        "bcl.conditionServer.url": {
-          "type": "string",
-          "default": "http://127.0.0.1:8080",
-          "description": "Base URL for a running Condition HTTP server used by lifecycle, coverage, action, incident, and compaction commands."
-        },
-        "bcl.conditionServer.tenant": {
-          "type": "string",
-          "default": "default",
-          "description": "Tenant header used for Condition HTTP API commands."
-        },
-        "bcl.condition.defaultLifecycle": {
-          "type": "string",
-          "default": "http_request",
-          "description": "Default lifecycle ID for Condition lifecycle playground requests."
         }
       }
-    },
-    "menus": {
-      "editor/context": [
-        {
-          "command": "bcl.formatSection",
-          "when": "editorLangId == bcl",
-          "group": "1_modification@1"
-        },
-        {
-          "command": "bcl.formatFile",
-          "when": "editorLangId == bcl",
-          "group": "1_modification@2"
-        }
-      ],
-      "explorer/context": [
-        {
-          "command": "bcl.formatFile",
-          "when": "resourceLangId == bcl",
-          "group": "7_modification@1"
-        },
-        {
-          "command": "bcl.formatFolder",
-          "when": "explorerResourceIsFolder",
-          "group": "7_modification@2"
-        }
-      ],
-      "commandPalette": [
-        {
-          "command": "bcl.formatFile",
-          "when": "editorLangId == bcl || resourceLangId == bcl"
-        },
-        {
-          "command": "bcl.formatSection",
-          "when": "editorLangId == bcl"
-        }
-      ]
-    },
-    "keybindings": [
-      {
-        "command": "bcl.formatSection",
-        "key": "ctrl+k ctrl+f",
-        "mac": "cmd+k cmd+f",
-        "when": "editorLangId == bcl && editorTextFocus"
-      }
-    ]
-  },
-  "scripts": {
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "test": "npm run compile"
-  },
-  "devDependencies": {
-    "@types/node": "^20.14.8",
-    "@types/vscode": "^1.90.0",
-    "typescript": "^5.5.2"
-  },
-  "dependencies": {
-    "vscode-languageclient": "^9.0.1"
+    }
   }
 }

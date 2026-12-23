@@ -1,0 +1,7 @@
+project "modules-project-example" {
+  version "1"
+  name "modules-project-example"
+  default_entrypoint "main.bcl"
+  entrypoints ["main.bcl"]
+  lockfile "bcl.lock"
+}

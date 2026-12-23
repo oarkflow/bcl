@@ -88,7 +88,7 @@ func TestSimpleMarshalMatchesGeneric(t *testing.T) {
 		if !bytes.Equal(got, b.Bytes()) {
 			t.Fatalf("marshal mismatch for %+v: got %q, want %q", input, got, b.Bytes())
 		}
-		if input.Name == "precision" && !bytes.Contains(got, []byte("ratio 1.23457\n")) {
+		if input.Name == "precision" && !bytes.Contains(got, []byte("ratio 1.23456789\n")) {
 			t.Fatalf("float format changed: %q", got)
 		}
 	}

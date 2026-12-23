@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,13 @@ import (
 )
 
 type DecisionProgram struct {
+	// Hash is the SHA-256 content hash of the program's decision-relevant
+	// content (see DecisionProgramHash). It is computed at compile time and
+	// copied into every DecisionResult. Programs are immutable once compiled;
+	// call ComputeHash after building or mutating one by hand.
+	Hash string `json:"hash,omitempty"`
+	// Version is the document/release version declared for the program, if any.
+	Version            string                               `json:"version,omitempty"`
 	Modules            []string                             `json:"modules,omitempty"`
 	Constants          map[string]any                       `json:"constants,omitempty"`
 	Decisions          map[string]*DecisionDefinition       `json:"decisions,omitempty"`
@@ -46,6 +54,9 @@ type DecisionDefinition struct {
 	Params   []DecisionParam `json:"params,omitempty"`
 	Metadata map[string]any  `json:"metadata,omitempty"`
 	Span     Span            `json:"span,omitempty"`
+
+	usesCall         bool
+	usesCallComputed bool
 }
 
 type DecisionContract struct {
@@ -73,15 +84,26 @@ type DecisionRule struct {
 }
 
 type RankingDefinition struct {
-	ID           string         `json:"id"`
-	Module       string         `json:"module,omitempty"`
-	Dataset      string         `json:"dataset,omitempty"`
-	Selection    string         `json:"selection,omitempty"`
-	PriorityPath string         `json:"priority_path,omitempty"`
-	CostPath     string         `json:"cost_path,omitempty"`
-	Rules        []DecisionRule `json:"rules,omitempty"`
-	Scores       []RankingScore `json:"scores,omitempty"`
-	Span         Span           `json:"span,omitempty"`
+	ID        string `json:"id"`
+	Module    string `json:"module,omitempty"`
+	Dataset   string `json:"dataset,omitempty"`
+	Selection string `json:"selection,omitempty"`
+	// TopK is the number of ranked candidates returned in DecisionResult.Ranks.
+	// It is derived from Selection ("top_3", "top 3") or a top/limit/k
+	// assignment. Zero means the default of one (best only).
+	TopK int `json:"top_k,omitempty"`
+	// TieBreak lists deterministic tie-break keys, each "path asc" or
+	// "path desc" (path is looked up in candidate facts; "id" and "score"
+	// are special). Remaining ties break by candidate ID, then input order.
+	TieBreak []string `json:"tie_break,omitempty"`
+	// ExplainPerMetric records per-metric score contributions on each rank
+	// even when the evaluation explain trace is off.
+	ExplainPerMetric bool           `json:"explain_per_metric,omitempty"`
+	PriorityPath     string         `json:"priority_path,omitempty"`
+	CostPath         string         `json:"cost_path,omitempty"`
+	Rules            []DecisionRule `json:"rules,omitempty"`
+	Scores           []RankingScore `json:"scores,omitempty"`
+	Span             Span           `json:"span,omitempty"`
 }
 
 type RankingScore struct {
@@ -89,6 +111,23 @@ type RankingScore struct {
 	Metric    string  `json:"metric,omitempty"`
 	Weight    float64 `json:"weight,omitempty"`
 	Normalize []any   `json:"normalize,omitempty"`
+	// NormalizeMode is "", "min_max" or "z_score". A declared numeric range
+	// (normalize 0 10) is min_max against those bounds, clamped to [0,1];
+	// bare min_max/z_score normalize across the eligible candidates.
+	NormalizeMode     string  `json:"normalize_mode,omitempty"`
+	NormalizeMin      float64 `json:"normalize_min,omitempty"`
+	NormalizeMax      float64 `json:"normalize_max,omitempty"`
+	HasNormalizeRange bool    `json:"-"`
+}
+
+// RankingMetricExplanation is one metric's contribution to a candidate score.
+type RankingMetricExplanation struct {
+	Metric       string  `json:"metric"`
+	Raw          float64 `json:"raw"`
+	Normalized   float64 `json:"normalized"`
+	Weight       float64 `json:"weight"`
+	Contribution float64 `json:"contribution"`
+	Mode         string  `json:"mode,omitempty"`
 }
 
 type DatasetDefinition struct {
@@ -186,6 +225,8 @@ type DecisionCounterfactual struct {
 }
 
 type DecisionObservation struct {
+	ProgramHash      string   `json:"program_hash,omitempty"`
+	ProgramVersion   string   `json:"program_version,omitempty"`
 	DecisionID       string   `json:"decision_id,omitempty"`
 	Effect           string   `json:"effect,omitempty"`
 	PolicyID         string   `json:"policy_id,omitempty"`
@@ -237,22 +278,27 @@ type DecisionPlatformFeatures struct {
 }
 
 type DecisionResult struct {
-	DecisionID      string                   `json:"decision_id,omitempty"`
-	Effect          string                   `json:"effect"`
-	Allowed         bool                     `json:"allowed"`
-	PolicyID        string                   `json:"policy_id,omitempty"`
-	Reason          string                   `json:"reason,omitempty"`
-	ReasonCode      string                   `json:"reason_code,omitempty"`
-	Tags            []string                 `json:"tags,omitempty"`
-	Score           float64                  `json:"score,omitempty"`
-	Outcome         *DecisionOutcome         `json:"outcome,omitempty"`
-	Attributes      map[string]any           `json:"attributes,omitempty"`
-	Metadata        map[string]any           `json:"metadata,omitempty"`
-	Actions         []DecisionAction         `json:"actions,omitempty"`
-	Events          []DecisionAction         `json:"events,omitempty"`
-	Obligations     []DecisionAction         `json:"obligations,omitempty"`
-	Advice          []DecisionAction         `json:"advice,omitempty"`
-	Rank            *DecisionRank            `json:"rank,omitempty"`
+	ProgramHash    string           `json:"program_hash,omitempty"`
+	ProgramVersion string           `json:"program_version,omitempty"`
+	DecisionID     string           `json:"decision_id,omitempty"`
+	Effect         string           `json:"effect"`
+	Allowed        bool             `json:"allowed"`
+	PolicyID       string           `json:"policy_id,omitempty"`
+	Reason         string           `json:"reason,omitempty"`
+	ReasonCode     string           `json:"reason_code,omitempty"`
+	Tags           []string         `json:"tags,omitempty"`
+	Score          float64          `json:"score,omitempty"`
+	Outcome        *DecisionOutcome `json:"outcome,omitempty"`
+	Attributes     map[string]any   `json:"attributes,omitempty"`
+	Metadata       map[string]any   `json:"metadata,omitempty"`
+	Actions        []DecisionAction `json:"actions,omitempty"`
+	Events         []DecisionAction `json:"events,omitempty"`
+	Obligations    []DecisionAction `json:"obligations,omitempty"`
+	Advice         []DecisionAction `json:"advice,omitempty"`
+	Rank           *DecisionRank    `json:"rank,omitempty"`
+	// Ranks holds the top-K ranked candidates when a ranking selects more
+	// than one. Rank is always Ranks[0] when Ranks is non-empty.
+	Ranks           []DecisionRank           `json:"ranks,omitempty"`
 	Counterfactuals []DecisionCounterfactual `json:"counterfactuals,omitempty"`
 	Evaluated       int                      `json:"evaluated"`
 	Trace           []string                 `json:"trace,omitempty"`
@@ -262,16 +308,19 @@ type DecisionResult struct {
 }
 
 type DecisionAnswer struct {
-	DecisionID  string         `json:"decision_id,omitempty"`
-	Effect      string         `json:"effect"`
-	Allowed     bool           `json:"allowed"`
-	Reason      string         `json:"reason,omitempty"`
-	ReasonCode  string         `json:"reason_code,omitempty"`
-	Tags        []string       `json:"tags,omitempty"`
-	Score       float64        `json:"score,omitempty"`
-	Attributes  map[string]any `json:"attributes,omitempty"`
-	Rank        *DecisionRank  `json:"rank,omitempty"`
-	Diagnostics []Diagnostic   `json:"diagnostics,omitempty"`
+	ProgramHash    string         `json:"program_hash,omitempty"`
+	ProgramVersion string         `json:"program_version,omitempty"`
+	DecisionID     string         `json:"decision_id,omitempty"`
+	Effect         string         `json:"effect"`
+	Allowed        bool           `json:"allowed"`
+	Reason         string         `json:"reason,omitempty"`
+	ReasonCode     string         `json:"reason_code,omitempty"`
+	Tags           []string       `json:"tags,omitempty"`
+	Score          float64        `json:"score,omitempty"`
+	Attributes     map[string]any `json:"attributes,omitempty"`
+	Rank           *DecisionRank  `json:"rank,omitempty"`
+	Ranks          []DecisionRank `json:"ranks,omitempty"`
+	Diagnostics    []Diagnostic   `json:"diagnostics,omitempty"`
 }
 
 func (r *DecisionResult) Answer() DecisionAnswer {
@@ -279,16 +328,19 @@ func (r *DecisionResult) Answer() DecisionAnswer {
 		return DecisionAnswer{}
 	}
 	return DecisionAnswer{
-		DecisionID:  r.DecisionID,
-		Effect:      r.Effect,
-		Allowed:     r.Allowed,
-		Reason:      r.Reason,
-		ReasonCode:  r.ReasonCode,
-		Tags:        r.Tags,
-		Score:       r.Score,
-		Attributes:  r.Attributes,
-		Rank:        r.Rank,
-		Diagnostics: r.Diagnostics,
+		ProgramHash:    r.ProgramHash,
+		ProgramVersion: r.ProgramVersion,
+		DecisionID:     r.DecisionID,
+		Effect:         r.Effect,
+		Allowed:        r.Allowed,
+		Reason:         r.Reason,
+		ReasonCode:     r.ReasonCode,
+		Tags:           r.Tags,
+		Score:          r.Score,
+		Attributes:     r.Attributes,
+		Rank:           r.Rank,
+		Ranks:          r.Ranks,
+		Diagnostics:    r.Diagnostics,
 	}
 }
 
@@ -350,6 +402,8 @@ func (r *DecisionResult) Reset() {
 	if r == nil {
 		return
 	}
+	r.ProgramHash = ""
+	r.ProgramVersion = ""
 	r.DecisionID = ""
 	r.Effect = ""
 	r.Allowed = false
@@ -359,6 +413,7 @@ func (r *DecisionResult) Reset() {
 	r.Tags = r.Tags[:0]
 	r.Score = 0
 	r.Rank = nil
+	r.Ranks = r.Ranks[:0]
 	r.Evaluated = 0
 	r.Actions = r.Actions[:0]
 	r.Events = r.Events[:0]
@@ -395,6 +450,9 @@ type DecisionRank struct {
 	ID    string         `json:"id"`
 	Score float64        `json:"score"`
 	Facts map[string]any `json:"facts,omitempty"`
+	// Explanation carries per-metric contributions when ranking explain is
+	// on (evaluation explain, or ranking explain_per_metric).
+	Explanation []RankingMetricExplanation `json:"explanation,omitempty"`
 }
 
 type DecisionActionHandler func(action DecisionAction, result *DecisionResult) error
@@ -406,6 +464,12 @@ type DecisionEvaluateOptions struct {
 	ValidateInput bool
 	Strict        bool
 	Verbose       bool
+	// MaxRules bounds how many rules one evaluation may examine. Zero means
+	// no bound. Exceeding it returns ErrDecisionBudgetExceeded.
+	MaxRules int
+	// MaxCandidates bounds ranking candidates examined. Zero means no bound
+	// beyond dataset record caps.
+	MaxCandidates int
 }
 
 type DecisionEngine struct {
@@ -627,13 +691,20 @@ type decisionBuilder struct {
 	compiler   *compiler
 	moduleSeen map[string]bool
 	order      int
+	diags      []Diagnostic
+	// seenDecl tracks "kind\x00id" declarations so a second decision_table,
+	// policy, ranking, dataset, bundle, ... with the same ID is a diagnostic
+	// instead of a silent merge/overwrite. Complementary kinds that share a
+	// decision ID (decision_table + rule_set scoring rules, decision_schema)
+	// remain a supported merge.
+	seenDecl map[string]Span
 }
 
 func newDecisionBuilder(opts *Options) *decisionBuilder {
 	if opts == nil {
 		opts = &Options{}
 	}
-	b := &decisionBuilder{opts: opts, consts: map[string]Value{}, constVals: map[string]any{}, templates: map[string]*Block{}, moduleSeen: map[string]bool{}}
+	b := &decisionBuilder{opts: opts, consts: map[string]Value{}, constVals: map[string]any{}, templates: map[string]*Block{}, moduleSeen: map[string]bool{}, seenDecl: map[string]Span{}}
 	b.compiler = &compiler{
 		opts:        opts,
 		out:         &Normalized{Body: map[string]any{}, Constants: map[string]any{}, Params: map[string]any{}, Predicates: map[string]any{}, Sets: map[string][]any{}, Types: map[string]string{}, Schemas: map[string]any{}, Namespaces: map[string]any{}},
@@ -685,6 +756,20 @@ func (b *decisionBuilder) build(doc *Document, n *Normalized) *DecisionProgram {
 	b.collectSchemas(prog, doc.Items)
 	b.applyContracts(prog)
 	sort.Strings(prog.Modules)
+	prog.Diagnostics = append(prog.Diagnostics, b.diags...)
+	if n != nil && n.Version != "" {
+		prog.Version = n.Version
+	}
+	if prog.Version == "" && len(prog.Releases) == 1 {
+		for _, release := range prog.Releases {
+			prog.Version = release.Version
+		}
+	}
+	for _, def := range prog.Decisions {
+		def.usesCall = decisionUsesCall(def)
+		def.usesCallComputed = true
+	}
+	prog.Hash = DecisionProgramHash(prog)
 	return prog
 }
 
@@ -795,48 +880,84 @@ func (b *decisionBuilder) walk(prog *DecisionProgram, nodes []Node, module strin
 				prog.Modules = append(prog.Modules, block.ID)
 				b.moduleSeen[block.ID] = true
 			}
+			if prog.Version == "" {
+				for _, item := range block.Body {
+					if a, ok := item.(*Assignment); ok && a.Name == "version" {
+						prog.Version = scalarString(b.compiler.value(a.Value))
+					}
+				}
+			}
 			b.walk(prog, block.Body, block.ID)
 		case "policy":
+			if !b.declareOnce("policy", block) {
+				continue
+			}
 			if d := b.decisionFromPolicy(block, module); d != nil {
-				prog.Decisions[d.ID] = d
+				if existing := prog.Decisions[d.ID]; existing != nil {
+					// A policy may complement a decision_table/rule_set with the
+					// same ID; its rules join that decision instead of replacing it.
+					existing.Rules = append(existing.Rules, d.Rules...)
+					sortDecisionRules(existing.Rules)
+				} else {
+					prog.Decisions[d.ID] = d
+				}
 			}
 		case "decision_table":
-			b.mergeDecisionTable(prog, block, module)
+			if b.declareOnce("decision_table", block) {
+				b.mergeDecisionTable(prog, block, module)
+			}
 		case "decision_schema":
-			if c := b.contractFromBlock(block); c != nil {
-				prog.Contracts[c.ID] = c
+			if b.declareOnce("decision_schema", block) {
+				if c := b.contractFromBlock(block); c != nil {
+					prog.Contracts[c.ID] = c
+				}
 			}
 		case "rule_set":
-			b.mergeRuleSet(prog, block, module)
+			if b.declareOnce("rule_set", block) {
+				b.mergeRuleSet(prog, block, module)
+			}
 		case "ranking":
-			if r := b.rankingFromBlock(block, module); r != nil {
-				prog.Rankings[r.ID] = r
+			if b.declareOnce("ranking", block) {
+				if r := b.rankingFromBlock(block, module); r != nil {
+					prog.Rankings[r.ID] = r
+				}
 			}
 		case "dataset":
-			if d := b.datasetFromBlock(block, module); d != nil {
-				prog.Datasets[d.ID] = d
+			if b.declareOnce("dataset", block) {
+				if d := b.datasetFromBlock(block, module); d != nil {
+					prog.Datasets[d.ID] = d
+				}
 			}
 		case "reason_code_catalog":
-			if block.ID != "" {
+			if block.ID != "" && b.declareOnce("reason_code_catalog", block) {
 				prog.ReasonCodeCatalogs[block.ID] = b.reasonCodeCatalogFromBlock(block)
 			}
 		case "decision_bundle":
-			if bundle := b.bundleFromBlock(block); bundle != nil {
-				prog.Bundles[bundle.ID] = bundle
+			if b.declareOnce("decision_bundle", block) {
+				if bundle := b.bundleFromBlock(block); bundle != nil {
+					prog.Bundles[bundle.ID] = bundle
+				}
 			}
 		case "decision_release":
-			if release := b.releaseFromBlock(block); release != nil {
-				prog.Releases[release.ID] = release
+			if b.declareOnce("decision_release", block) {
+				if release := b.releaseFromBlock(block); release != nil {
+					prog.Releases[release.ID] = release
+				}
 			}
 		case "gate":
-			if gate := b.gateFromBlock(block); gate != nil {
-				prog.Gates[gate.ID] = gate
+			if b.declareOnce("gate", block) {
+				if gate := b.gateFromBlock(block); gate != nil {
+					prog.Gates[gate.ID] = gate
+				}
 			}
 		case "rule_template":
-			if block.ID != "" {
+			if block.ID != "" && b.declareOnce("rule_template", block) {
 				prog.RuleTemplates[block.ID] = b.ruleTemplateBodyFromBlock(block)
 			}
 		case "action":
+			// Actions are shared/redefinable across decisions in existing
+			// programs (e.g. several action "notify" blocks); last wins,
+			// unlike decision/ranking/dataset/bundle IDs above.
 			if block.ID != "" {
 				prog.Actions[block.ID] = b.nodesToBody(block.Body)
 			}
@@ -852,6 +973,29 @@ func (b *decisionBuilder) walk(prog *DecisionProgram, nodes []Node, module strin
 			b.walk(prog, block.Body, module)
 		}
 	}
+}
+
+// declareOnce records a declaration and reports whether it is the first of
+// its kind with this ID. Duplicates are errors and are skipped, so the first
+// declaration wins deterministically instead of a silent merge/overwrite.
+func (b *decisionBuilder) declareOnce(kind string, block *Block) bool {
+	if block == nil || block.ID == "" {
+		return true
+	}
+	if b.seenDecl == nil {
+		b.seenDecl = map[string]Span{}
+	}
+	key := kind + "\x00" + block.ID
+	if first, ok := b.seenDecl[key]; ok {
+		b.diags = append(b.diags, Diagnostic{
+			Severity: "error",
+			Message:  fmt.Sprintf("duplicate %s %q (first declared at %s:%d:%d)", kind, block.ID, first.File, first.Start.Line, first.Start.Column),
+			Span:     block.Span,
+		})
+		return false
+	}
+	b.seenDecl[key] = block.Span
+	return true
 }
 
 func (b *decisionBuilder) decisionFromPolicy(block *Block, module string) *DecisionDefinition {
@@ -876,7 +1020,11 @@ func (b *decisionBuilder) decisionFromPolicy(block *Block, module string) *Decis
 			}
 			d.Metadata["explicit_default"] = true
 		case "strategy":
-			d.Strategy = scalarString(b.compiler.value(a.Value))
+			b.applyDecisionStrategy(d, scalarString(b.compiler.value(a.Value)))
+		case "hit_policy":
+			b.applyHitPolicy(d, scalarString(b.compiler.value(a.Value)))
+		case "output_priority", "output_order", "priority_order":
+			d.Metadata["output_priority"] = stringList(b.compiler.value(a.Value))
 		case "effect":
 			rule := DecisionRule{ID: block.ID, Effect: scalarString(b.compiler.value(a.Value)), Source: "policy", Order: b.nextOrder(), Span: a.Span}
 			rule.Condition = conditionAfter(block.Body, i, b)
@@ -913,13 +1061,18 @@ func (b *decisionBuilder) contractFromBlock(block *Block) *DecisionContract {
 			c.Default = scalarString(b.compiler.value(a.Value))
 		case "strategy":
 			c.Strategy = scalarString(b.compiler.value(a.Value))
+		case "hit_policy":
+			if policy := normalizeHitPolicy(scalarString(b.compiler.value(a.Value))); policy != "" {
+				c.Strategy = strategyForHitPolicy(policy)
+			}
 		}
 	}
 	return c
 }
 
 func (b *decisionBuilder) applyContracts(prog *DecisionProgram) {
-	for id, contract := range prog.Contracts {
+	for _, id := range sortedContractIDs(prog.Contracts) {
+		contract := prog.Contracts[id]
 		d := prog.Decisions[id]
 		if d == nil {
 			d = &DecisionDefinition{ID: id, Default: "deny", Strategy: "deny_overrides"}
@@ -955,6 +1108,19 @@ func (b *decisionBuilder) mergeDecisionTable(prog *DecisionProgram, block *Block
 		d.Metadata["approval"] = approval
 	}
 	for _, n := range block.Body {
+		if child, ok := n.(*Block); ok && (child.Type == "outputs" || child.Type == "output") {
+			for _, item := range child.Body {
+				if a, ok := item.(*Assignment); ok {
+					switch a.Name {
+					case "priority", "order", "output_priority", "output_order", "effects":
+						if xs := stringList(b.compiler.value(a.Value)); len(xs) > 0 {
+							d.Metadata["output_priority"] = xs
+						}
+					}
+				}
+			}
+			continue
+		}
 		a, ok := n.(*Assignment)
 		if !ok {
 			continue
@@ -967,14 +1133,13 @@ func (b *decisionBuilder) mergeDecisionTable(prog *DecisionProgram, block *Block
 			}
 			d.Metadata["explicit_default"] = true
 		case "strategy":
-			if strategy := scalarString(b.compiler.value(a.Value)); strategy != "" {
-				d.Strategy = strategy
-			}
+			b.applyDecisionStrategy(d, scalarString(b.compiler.value(a.Value)))
 		case "hit_policy":
-			if policy := scalarString(b.compiler.value(a.Value)); policy != "" {
-				d.Metadata["hit_policy"] = policy
-				d.Strategy = strategyForHitPolicy(policy)
-			}
+			b.applyHitPolicy(d, scalarString(b.compiler.value(a.Value)))
+		case "output_priority", "output_order", "priority_order":
+			d.Metadata["output_priority"] = stringList(b.compiler.value(a.Value))
+		case "immutable_fields", "immutable":
+			d.Metadata["immutable_fields"] = stringList(b.compiler.value(a.Value))
 		}
 	}
 	for _, row := range b.decisionRuleBlocks(block.Body, "row") {
@@ -1010,8 +1175,15 @@ func (b *decisionBuilder) mergeRuleSet(prog *DecisionProgram, block *Block, modu
 		}
 		switch a.Name {
 		case "strategy", "execution_mode":
-			if strategy := scalarString(b.compiler.value(a.Value)); strategy != "" {
-				d.Strategy = strategy
+			b.applyDecisionStrategy(d, scalarString(b.compiler.value(a.Value)))
+		case "hit_policy":
+			b.applyHitPolicy(d, scalarString(b.compiler.value(a.Value)))
+		case "output_priority", "output_order", "priority_order":
+			d.Metadata["output_priority"] = stringList(b.compiler.value(a.Value))
+		case "default":
+			if v := scalarString(b.compiler.value(a.Value)); v != "" {
+				d.Default = v
+				d.Metadata["explicit_default"] = true
 			}
 		}
 	}
@@ -1134,6 +1306,7 @@ func (b *decisionBuilder) decisionRuleFromBlock(block *Block, source string) Dec
 			r.Condition = b.conditionValue(a.Value)
 		case "then":
 			r.Then = b.valueObject(a.Value)
+			preserveScoreExpr(a.Value, r.Then)
 			r.Effect = decisionEffectFromThen(r.Then)
 		case "effect", "decision":
 			r.Effect = scalarString(b.compiler.value(a.Value))
@@ -1148,6 +1321,33 @@ func (b *decisionBuilder) decisionRuleFromBlock(block *Block, source string) Dec
 		}
 	}
 	return r
+}
+
+// preserveScoreExpr keeps `score = <expr>` as an unevaluated expression.
+// The generic compiler value path constant-folds it against unknown input
+// variables (producing "<nil>100"), so the raw expression text is restored
+// here and evaluated per-request by applyThenExpressions.
+func preserveScoreExpr(v Value, then map[string]any) {
+	obj, ok := v.(*Object)
+	if !ok || then == nil {
+		return
+	}
+	for _, field := range obj.Fields {
+		a, ok := field.(*Assignment)
+		if !ok {
+			continue
+		}
+		if a.Name == "score" {
+			if expr, ok := a.Value.(*Expr); ok && expr.Raw != "" {
+				then["score"] = map[string]any{"$expr": expr.Raw}
+			}
+		}
+		if a.Name == "outcome" {
+			if outcome := blockBodyMap(then["outcome"]); outcome != nil {
+				preserveScoreExpr(a.Value, outcome)
+			}
+		}
+	}
 }
 
 func (b *decisionBuilder) reasonCodeCatalogFromBlock(block *Block) map[string]map[string]any {
@@ -1307,8 +1507,21 @@ func (b *decisionBuilder) rankingFromBlock(block *Block, module string) *Ranking
 			switch x.Name {
 			case "dataset":
 				r.Dataset = scalarString(b.compiler.value(x.Value))
-			case "selection":
-				r.Selection = scalarString(b.compiler.value(x.Value))
+			case "selection", "select":
+				applyRankingSelection(r, b.compiler.value(x.Value))
+			case "top", "top_k", "limit", "k":
+				if n := intValue(b.compiler.value(x.Value)); n > 0 {
+					r.TopK = int(n)
+				}
+			case "tie_break", "tiebreak", "tie_breaker":
+				r.TieBreak = append(r.TieBreak, parseTieBreak(b.compiler.value(x.Value))...)
+			case "explain_per_metric":
+				r.ExplainPerMetric = boolValue(b.compiler.value(x.Value))
+			case "explain":
+				v := b.compiler.value(x.Value)
+				if boolValue(v) || scalarString(v) == "per_metric" {
+					r.ExplainPerMetric = true
+				}
 			case "priority_path":
 				r.PriorityPath = scalarString(b.compiler.value(x.Value))
 			case "cost_path":
@@ -1324,6 +1537,27 @@ func (b *decisionBuilder) rankingFromBlock(block *Block, module string) *Ranking
 					}
 				}
 				r.Rules = append(r.Rules, rule)
+			case "select", "selection":
+				for _, item := range x.Body {
+					a, ok := item.(*Assignment)
+					if !ok {
+						continue
+					}
+					switch a.Name {
+					case "top", "top_k", "limit", "k", "count":
+						if n := intValue(b.compiler.value(a.Value)); n > 0 {
+							r.TopK = int(n)
+							r.Selection = fmt.Sprintf("top_%d", r.TopK)
+						}
+					case "mode", "selection":
+						applyRankingSelection(r, b.compiler.value(a.Value))
+					}
+				}
+			case "tie_break", "tiebreak":
+				body := b.nodesToBody(x.Body)
+				for _, key := range sortedAnyKeys(body) {
+					r.TieBreak = append(r.TieBreak, key+" "+scalarString(body[key]))
+				}
 			case "score":
 				score := RankingScore{ID: x.ID, Weight: 1}
 				for _, item := range x.Body {
@@ -1338,13 +1572,183 @@ func (b *decisionBuilder) rankingFromBlock(block *Block, module string) *Ranking
 						score.Weight, _ = numericFloat(b.compiler.value(a.Value))
 					case "normalize":
 						score.Normalize = append(score.Normalize, b.compiler.value(a.Value))
+					default:
+						// `normalize 0 10` arrives as normalize=0 plus a
+						// bare numeric assignment named "10".
+						if n, err := parseFloatName(a.Name); err == nil && len(score.Normalize) == 1 {
+							score.Normalize = append(score.Normalize, n)
+						}
 					}
 				}
+				applyNormalizeSpec(&score)
 				r.Scores = append(r.Scores, score)
 			}
 		}
 	}
+	if r.TopK <= 0 {
+		r.TopK = 1
+	}
 	return r
+}
+
+// applyRankingSelection interprets selection values: "best" / "highest_score"
+// / "weighted" (top 1), "top_3" / "top-3" / "top 3" / "top3", a bare number,
+// or a map with top/k/limit.
+func applyRankingSelection(r *RankingDefinition, v any) {
+	switch x := v.(type) {
+	case string:
+		sel := strings.ToLower(strings.TrimSpace(x))
+		r.Selection = sel
+		norm := strings.NewReplacer("-", "_", " ", "_").Replace(sel)
+		if strings.HasPrefix(norm, "top") {
+			num := strings.Trim(strings.TrimPrefix(norm, "top"), "_")
+			if n, err := parsePositiveInt(num); err == nil && n > 0 {
+				r.TopK = n
+			}
+		}
+	case map[string]any:
+		for _, key := range []string{"top", "top_k", "k", "limit", "count"} {
+			if n := intValue(x[key]); n > 0 {
+				r.TopK = int(n)
+				r.Selection = fmt.Sprintf("top_%d", r.TopK)
+				return
+			}
+		}
+		if mode := scalarString(firstNonNil(x["mode"], x["selection"])); mode != "" {
+			applyRankingSelection(r, mode)
+		}
+	default:
+		if n := intValue(v); n > 0 {
+			r.TopK = int(n)
+			r.Selection = fmt.Sprintf("top_%d", r.TopK)
+		} else if sel := scalarString(v); sel != "" {
+			applyRankingSelection(r, sel)
+		}
+	}
+}
+
+func parseFloatName(name string) (float64, error) {
+	return strconv.ParseFloat(strings.TrimSpace(name), 64)
+}
+
+func parsePositiveInt(s string) (int, error) {
+	n := 0
+	if s == "" {
+		return 0, fmt.Errorf("empty number")
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return 0, fmt.Errorf("not a number: %q", s)
+		}
+		n = n*10 + int(ch-'0')
+	}
+	return n, nil
+}
+
+// parseTieBreak accepts ["cost asc", "id asc"], "cost asc, id asc", or a list
+// of bare paths (ascending).
+func parseTieBreak(v any) []string {
+	var raw []string
+	switch x := v.(type) {
+	case string:
+		for _, part := range strings.Split(x, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				raw = append(raw, part)
+			}
+		}
+	default:
+		raw = stringList(v)
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		fields := strings.Fields(strings.TrimSpace(item))
+		if len(fields) == 0 {
+			continue
+		}
+		dir := "asc"
+		if len(fields) > 1 && strings.HasPrefix(strings.ToLower(fields[len(fields)-1]), "desc") {
+			dir = "desc"
+			fields = fields[:len(fields)-1]
+		} else if len(fields) > 1 && strings.HasPrefix(strings.ToLower(fields[len(fields)-1]), "asc") {
+			fields = fields[:len(fields)-1]
+		}
+		out = append(out, strings.Join(fields, " ")+" "+dir)
+	}
+	return out
+}
+
+// applyNormalizeSpec derives NormalizeMode/range from the raw normalize
+// values: "min_max", "z_score", a numeric pair (declared min/max bounds), or
+// a map {mode, min, max}.
+func applyNormalizeSpec(score *RankingScore) {
+	var flat []any
+	var flatten func(v any)
+	flatten = func(v any) {
+		switch x := v.(type) {
+		case []any:
+			for _, item := range x {
+				flatten(item)
+			}
+		case []map[string]any:
+			for _, item := range x {
+				flatten(item)
+			}
+		default:
+			flat = append(flat, v)
+		}
+	}
+	for _, v := range score.Normalize {
+		flatten(v)
+	}
+	var nums []float64
+	for _, v := range flat {
+		switch x := v.(type) {
+		case string:
+			switch strings.ToLower(strings.ReplaceAll(strings.TrimSpace(x), "-", "_")) {
+			case "min_max", "minmax":
+				score.NormalizeMode = "min_max"
+			case "z_score", "zscore", "standard":
+				score.NormalizeMode = "z_score"
+			case "none", "":
+			default:
+				if n, ok := numericFloat(parseInlineNumber(x)); ok {
+					nums = append(nums, n)
+				}
+			}
+		case map[string]any:
+			if mode := scalarString(firstNonNil(x["mode"], x["type"])); mode != "" {
+				score.Normalize = append(score.Normalize, mode)
+				applyNormalizeSpec(score)
+				return
+			}
+			if lo, ok := numericFloat(x["min"]); ok {
+				if hi, ok := numericFloat(x["max"]); ok {
+					nums = append(nums, lo, hi)
+				}
+			}
+		default:
+			if n, ok := numericFloat(v); ok {
+				nums = append(nums, n)
+			}
+		}
+	}
+	if len(nums) >= 2 {
+		score.NormalizeMode = "min_max"
+		score.NormalizeMin, score.NormalizeMax = nums[0], nums[1]
+		if score.NormalizeMax < score.NormalizeMin {
+			score.NormalizeMin, score.NormalizeMax = score.NormalizeMax, score.NormalizeMin
+		}
+		score.HasNormalizeRange = true
+	}
+}
+
+func sortedAnyKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (b *decisionBuilder) datasetFromBlock(block *Block, module string) *DatasetDefinition {
@@ -1502,19 +1906,77 @@ func isInlineDecisionEffect(a *Assignment, b *decisionBuilder) bool {
 	return scalarString(b.compiler.value(a.Value)) != ""
 }
 
-func strategyForHitPolicy(policy string) string {
+// normalizeHitPolicy canonicalizes a DMN hit-policy name. It returns "" for
+// names that are not hit policies.
+func normalizeHitPolicy(policy string) string {
+	policy = strings.ToLower(strings.TrimSpace(policy))
+	policy = strings.ReplaceAll(policy, "-", "_")
+	policy = strings.ReplaceAll(policy, " ", "_")
 	switch policy {
-	case "first":
+	case "unique", "any", "priority", "first", "collect", "collect_sum",
+		"collect_min", "collect_max", "collect_count", "rule_order", "output_order":
+		return policy
+	case "c_sum", "sum":
+		return "collect_sum"
+	case "c_min", "min":
+		return "collect_min"
+	case "c_max", "max":
+		return "collect_max"
+	case "c_count", "count":
+		return "collect_count"
+	default:
+		return ""
+	}
+}
+
+func isHitPolicy(policy string) bool { return normalizeHitPolicy(policy) != "" }
+
+// strategyForHitPolicy maps a hit policy to the closest legacy strategy name,
+// kept for compatibility in DecisionDefinition.Strategy and contracts. The
+// canonical hit policy itself is preserved in Metadata["hit_policy"] and is
+// what evaluation actually uses.
+func strategyForHitPolicy(policy string) string {
+	switch normalizeHitPolicy(policy) {
+	case "first", "unique", "any":
 		return "first_match"
-	case "priority":
+	case "priority", "output_order":
 		return "highest_priority"
-	case "collect":
+	case "collect", "collect_sum", "collect_min", "collect_max", "collect_count", "rule_order":
 		return "collect_all"
-	case "unique":
-		return "first_match"
 	default:
 		return policy
 	}
+}
+
+// applyHitPolicy records a hit policy on a decision definition.
+func (b *decisionBuilder) applyHitPolicy(d *DecisionDefinition, policy string) {
+	if d == nil || strings.TrimSpace(policy) == "" {
+		return
+	}
+	if d.Metadata == nil {
+		d.Metadata = map[string]any{}
+	}
+	if canonical := normalizeHitPolicy(policy); canonical != "" {
+		d.Metadata["hit_policy"] = canonical
+		d.Strategy = strategyForHitPolicy(canonical)
+	} else {
+		// Keep the raw value so validation can report it precisely.
+		d.Metadata["hit_policy"] = policy
+		d.Strategy = policy
+	}
+}
+
+// applyDecisionStrategy accepts either a legacy strategy name or a DMN hit
+// policy name in a strategy assignment.
+func (b *decisionBuilder) applyDecisionStrategy(d *DecisionDefinition, strategy string) {
+	if d == nil || strings.TrimSpace(strategy) == "" {
+		return
+	}
+	if isHitPolicy(strategy) {
+		b.applyHitPolicy(d, strategy)
+		return
+	}
+	d.Strategy = strategy
 }
 
 func conditionAfter(nodes []Node, i int, b *decisionBuilder) map[string]any {
@@ -1564,26 +2026,41 @@ func EvaluateDecision(program *DecisionProgram, decision string, input map[strin
 }
 
 func evaluateDecisionInternal(program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions) (*DecisionResult, error) {
-	return evaluateDecisionInternalWithStack(program, decision, input, opts, evalOpts, nil)
+	return evaluateDecisionContextInternal(context.Background(), program, decision, input, opts, evalOpts, nil)
 }
 
-func evaluateDecisionInternalWithStack(program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, stack map[string]bool) (*DecisionResult, error) {
-	result := &DecisionResult{}
-	if err := evaluateDecisionIntoInternalWithStack(program, decision, input, opts, evalOpts, result, stack); err != nil {
+func evaluateDecisionInternalWithStack(program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, stack []string) (*DecisionResult, error) {
+	return evaluateDecisionContextInternal(context.Background(), program, decision, input, opts, evalOpts, stack)
+}
+
+func evaluateDecisionContextInternal(ctx context.Context, program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, stack []string) (*DecisionResult, error) {
+	result := decisionResultPool.Get().(*DecisionResult)
+	if err := evaluateDecisionIntoContextInternal(ctx, program, decision, input, opts, evalOpts, result, stack); err != nil {
+		ReleaseDecisionResult(result)
 		return nil, err
 	}
 	return result, nil
 }
 
 func evaluateDecisionIntoInternal(program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, result *DecisionResult) error {
-	return evaluateDecisionIntoInternalWithStack(program, decision, input, opts, evalOpts, result, nil)
+	return evaluateDecisionIntoContextInternal(context.Background(), program, decision, input, opts, evalOpts, result, nil)
 }
 
-func evaluateDecisionIntoInternalWithStack(program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, result *DecisionResult, stack map[string]bool) error {
+func evaluateDecisionIntoInternalWithStack(program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, result *DecisionResult, stack []string) error {
+	return evaluateDecisionIntoContextInternal(context.Background(), program, decision, input, opts, evalOpts, result, stack)
+}
+
+func evaluateDecisionIntoContextInternal(ctx context.Context, program *DecisionProgram, decision string, input map[string]any, opts *Options, evalOpts DecisionEvaluateOptions, result *DecisionResult, stack []string) error {
 	if result == nil {
 		return fmt.Errorf("nil decision result")
 	}
 	result.Reset()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("decision evaluation cancelled: %w", err)
+	}
 	if program == nil {
 		return fmt.Errorf("nil decision program")
 	}
@@ -1591,25 +2068,28 @@ func evaluateDecisionIntoInternalWithStack(program *DecisionProgram, decision st
 	if def == nil {
 		return fmt.Errorf("unknown decision %q", decision)
 	}
-	if stack == nil {
-		stack = map[string]bool{}
+	for _, id := range stack {
+		if id == decision {
+			return fmt.Errorf("recursive decision call %q", decision)
+		}
 	}
-	if stack[decision] {
-		return fmt.Errorf("recursive decision call %q", decision)
-	}
-	stack[decision] = true
-	defer delete(stack, decision)
+	stack = append(stack, decision)
 	vars := decisionVars(program, input)
+	result.ProgramHash = program.hash()
+	result.ProgramVersion = program.Version
 	result.DecisionID = decision
 	result.Effect = firstNonEmpty(def.Default, "deny")
 	if len(def.Params) > 0 {
 		params, paramDiags := resolveDecisionParams(def.Params, input)
 		if len(params) > 0 {
+			// vars may alias the caller's input map; never mutate it.
+			vars = cloneStringAny(vars)
 			vars["param"] = params
 		}
 		result.Diagnostics = append(result.Diagnostics, paramDiags...)
 		if len(result.Diagnostics) > 0 && evalOpts.Strict {
 			result.Allowed = result.Effect == "allow"
+			result.Outcome = normalizedDecisionOutcome(result)
 			return nil
 		}
 	}
@@ -1617,21 +2097,23 @@ func evaluateDecisionIntoInternalWithStack(program *DecisionProgram, decision st
 		result.Diagnostics = append(result.Diagnostics, validateDecisionInput(program, decision, input, opts)...)
 		if len(result.Diagnostics) > 0 && evalOpts.Strict {
 			result.Allowed = result.Effect == "allow"
+			result.Outcome = normalizedDecisionOutcome(result)
 			return nil
 		}
 	}
-	strategy := firstNonEmpty(def.Strategy, "deny_overrides")
 	explain := evalOpts.Explain
 	evalTime := decisionEvaluationTime(input, opts)
-	conditionOpts := decisionEvalOptions(opts, program, input, evalOpts, stack, result)
-	// first_match and highest_priority both pick one rule directly rather than
-	// combining every match through a policy strategy.
-	directSelect := strategy == "first_match" || strategy == "highest_priority"
-	var selectedDirect DecisionRule
-	hasSelectedDirect := false
-	var matchedPolicies []DecisionRule
+	conditionOpts := decisionEvalOptionsFor(ctx, opts, program, def, input, evalOpts, stack, result)
 	var matchedSelectable []DecisionRule
+	examined := 0
 	for _, rule := range def.Rules {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("decision evaluation cancelled: %w", err)
+		}
+		examined++
+		if evalOpts.MaxRules > 0 && examined > evalOpts.MaxRules {
+			return fmt.Errorf("%w: decision %q examined more than %d rules", ErrDecisionBudgetExceeded, decision, evalOpts.MaxRules)
+		}
 		if ok, msg := decisionRuleActive(rule, evalTime); !ok {
 			if explain {
 				result.Trace = append(result.Trace, rule.ID+": skipped effective window")
@@ -1665,7 +2147,10 @@ func evaluateDecisionIntoInternalWithStack(program *DecisionProgram, decision st
 			result.Explain = append(result.Explain, DecisionTrace{RuleID: rule.ID, Source: rule.Source, Phase: rule.Phase, Status: "matched", Effect: rule.Effect, Reason: rule.Reason, ReasonCode: rule.ReasonCode, Tags: rule.Tags, Priority: rule.Priority, ConditionResult: boolPtr(true)})
 		}
 		if rule.Source == "rule_set" || rule.Effect == "" && rule.Then != nil {
-			summary := applyDecisionRule(result, rule, opts)
+			// Rule-set and effect-less rules apply immediately, in stored
+			// (phase, priority, declaration) order: they carry scoring and
+			// side-effect actions rather than a selectable outcome.
+			summary := applyDecisionRule(result, rule, conditionOpts, vars)
 			if explain {
 				appendApplyTrace(result, rule, summary)
 			}
@@ -1673,51 +2158,45 @@ func evaluateDecisionIntoInternalWithStack(program *DecisionProgram, decision st
 		}
 		if rule.Effect != "" {
 			matchedSelectable = append(matchedSelectable, rule)
-			if directSelect {
-				// first_match picks the first rule that decides, but evaluation
-				// keeps going: later scoring rules still contribute, a "unique"
-				// hit policy can only report a conflict if it sees every match, and
-				// the explain trace should say why the remaining rules did not fire.
-				if !hasSelectedDirect {
-					selectedDirect = rule
-					hasSelectedDirect = true
-				}
-			} else {
-				matchedPolicies = append(matchedPolicies, rule)
-			}
 		}
 	}
-	if scalarString(def.Metadata["hit_policy"]) == "unique" && len(matchedSelectable) > 1 {
-		ids := make([]string, 0, len(matchedSelectable))
-		for _, rule := range matchedSelectable {
-			ids = append(ids, rule.ID)
+	selected, selectionDiags := selectDecisionRules(def, matchedSelectable)
+	result.Diagnostics = append(result.Diagnostics, selectionDiags...)
+	policy := hitPolicyOf(def)
+	baseScore := result.Score
+	aggregate := policy == "collect_sum" || policy == "collect_min" || policy == "collect_max" || policy == "collect_count"
+	var scoreDeltas []float64
+	for _, rule := range selected {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("decision evaluation cancelled: %w", err)
 		}
-		result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "warning", Message: fmt.Sprintf("decision %q unique hit policy matched multiple rules: %s", decision, strings.Join(ids, ", "))})
-	}
-	if directSelect && hasSelectedDirect {
-		summary := applyDecisionRule(result, selectedDirect, opts)
+		before := result.Score
+		summary := applyDecisionRule(result, rule, conditionOpts, vars)
+		if aggregate {
+			scoreDeltas = append(scoreDeltas, result.Score-before)
+		}
 		if explain {
-			appendApplyTrace(result, selectedDirect, summary)
-			result.Explain = append(result.Explain, DecisionTrace{RuleID: selectedDirect.ID, Source: selectedDirect.Source, Phase: selectedDirect.Phase, Status: "selected", Effect: selectedDirect.Effect, Reason: selectedDirect.Reason, ReasonCode: selectedDirect.ReasonCode, Tags: selectedDirect.Tags, Priority: selectedDirect.Priority})
-		}
-	} else {
-		for _, selected := range chooseDecisionPolicies(strategy, matchedPolicies) {
-			summary := applyDecisionRule(result, selected, opts)
-			if explain {
-				appendApplyTrace(result, selected, summary)
-				result.Explain = append(result.Explain, DecisionTrace{RuleID: selected.ID, Source: selected.Source, Phase: selected.Phase, Status: "selected", Effect: selected.Effect, Reason: selected.Reason, ReasonCode: selected.ReasonCode, Tags: selected.Tags, Priority: selected.Priority})
-			}
+			appendApplyTrace(result, rule, summary)
+			result.Explain = append(result.Explain, DecisionTrace{RuleID: rule.ID, Source: rule.Source, Phase: rule.Phase, Status: "selected", Effect: rule.Effect, Reason: rule.Reason, ReasonCode: rule.ReasonCode, Tags: rule.Tags, Priority: rule.Priority})
 		}
 	}
-	if rank := evaluateDecisionRank(program, decision, vars, input, conditionOpts, result, explain); rank != nil {
-		result.Rank = rank
+	switch policy {
+	case "collect_sum", "collect_min", "collect_max", "collect_count":
+		result.Score = aggregateCollectScore(policy, baseScore, scoreDeltas)
+	}
+	if ranks := evaluateDecisionRank(ctx, program, decision, vars, input, conditionOpts, result, explain, evalOpts.MaxCandidates); len(ranks) > 0 {
+		result.Ranks = ranks
+		rank := ranks[0]
+		result.Rank = &rank
 	}
 	result.Allowed = result.Effect == "allow"
 	result.Outcome = normalizedDecisionOutcome(result)
-	if !evalOpts.Explain {
+	if !explain {
 		result.Explain = nil
+		result.ExplainGraph = nil
+	} else {
+		result.ExplainGraph = decisionExplainGraph(result)
 	}
-	result.ExplainGraph = decisionExplainGraph(result)
 	return nil
 }
 
@@ -1845,34 +2324,12 @@ func chooseDecisionPolicies(strategy string, rules []DecisionRule) []DecisionRul
 	if len(rules) == 0 {
 		return nil
 	}
-	switch strategy {
-	case "first_match", "highest_priority":
-		return []DecisionRule{rules[0]}
-	case "collect_all":
-		return append([]DecisionRule(nil), rules...)
-	case "allow_overrides":
-		for _, rule := range rules {
-			if rule.Effect == "allow" {
-				return []DecisionRule{rule}
-			}
-		}
-	case "all_must_pass":
-		for _, rule := range rules {
-			if rule.Effect == "deny" {
-				return []DecisionRule{rule}
-			}
-		}
-		return []DecisionRule{rules[len(rules)-1]}
-	case "deny_overrides":
-		fallthrough
-	default:
-		for _, rule := range rules {
-			if rule.Effect == "deny" {
-				return []DecisionRule{rule}
-			}
-		}
+	def := &DecisionDefinition{Strategy: strategy}
+	if policy := normalizeHitPolicy(strategy); policy != "" {
+		def.Metadata = map[string]any{"hit_policy": policy}
 	}
-	return []DecisionRule{rules[0]}
+	selected, _ := selectDecisionRules(def, rules)
+	return selected
 }
 
 func decisionVars(program *DecisionProgram, input map[string]any) map[string]any {
@@ -1930,7 +2387,57 @@ func resolveDecisionParams(params []DecisionParam, input map[string]any) (map[st
 	return out, diags
 }
 
-func decisionEvalOptions(opts *Options, program *DecisionProgram, input map[string]any, evalOpts DecisionEvaluateOptions, stack map[string]bool, current *DecisionResult) *Options {
+// decisionEvalOptionsFor avoids building the host-function table when no
+// condition can call decision() and no host functions/scopes are configured:
+// the common explain-off hot path then allocates no options copy at all.
+func decisionEvalOptionsFor(ctx context.Context, opts *Options, program *DecisionProgram, def *DecisionDefinition, input map[string]any, evalOpts DecisionEvaluateOptions, stack []string, current *DecisionResult) *Options {
+	if opts == nil || (len(opts.EvalFunctions) == 0 && len(opts.Context) == 0 && len(opts.Session) == 0) {
+		decisionFunctions.RLock()
+		registered := len(decisionFunctions.m)
+		decisionFunctions.RUnlock()
+		if registered == 0 && !decisionUsesCall(def) {
+			return opts
+		}
+	}
+	return decisionEvalOptions(ctx, opts, program, input, evalOpts, stack, current)
+}
+
+func decisionUsesCall(def *DecisionDefinition) bool {
+	if def == nil {
+		return false
+	}
+	if def.usesCallComputed {
+		return def.usesCall
+	}
+	for _, rule := range def.Rules {
+		if conditionUsesCall(rule.Condition) {
+			return true
+		}
+	}
+	return false
+}
+
+func conditionUsesCall(condition any) bool {
+	switch x := condition.(type) {
+	case map[string]any:
+		for _, v := range x {
+			if conditionUsesCall(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, v := range x {
+			if conditionUsesCall(v) {
+				return true
+			}
+		}
+	case string:
+		return strings.Contains(x, "decision(")
+	}
+	return false
+}
+
+func decisionEvalOptions(ctx context.Context, opts *Options, program *DecisionProgram, input map[string]any, evalOpts DecisionEvaluateOptions, stack []string, current *DecisionResult) *Options {
 	cp := &Options{}
 	if opts != nil {
 		*cp = *opts
@@ -1952,7 +2459,7 @@ func decisionEvalOptions(opts *Options, program *DecisionProgram, input map[stri
 		if id == "" {
 			id = fmt.Sprint(args[0])
 		}
-		res, err := evaluateDecisionInternalWithStack(program, id, input, cp, evalOpts, cloneBoolMap(stack))
+		res, err := evaluateDecisionContextInternal(ctx, program, id, input, cp, evalOpts, append([]string(nil), stack...))
 		if err != nil {
 			if current != nil {
 				current.Diagnostics = append(current.Diagnostics, Diagnostic{Severity: "error", Message: err.Error()})
@@ -2105,14 +2612,6 @@ func runtimeScopeCall(scopeName string, scope map[string]any, fnName string, arg
 	}
 }
 
-func cloneBoolMap(in map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
 func decisionResultMap(result *DecisionResult) map[string]any {
 	if result == nil {
 		return nil
@@ -2185,7 +2684,7 @@ type decisionApplySummary struct {
 	AdviceStart     int
 }
 
-func applyDecisionRule(result *DecisionResult, rule DecisionRule, opts *Options) decisionApplySummary {
+func applyDecisionRule(result *DecisionResult, rule DecisionRule, opts *Options, vars map[string]any) decisionApplySummary {
 	beforeScore := result.Score
 	beforeActions := len(result.Actions)
 	beforeEvents := len(result.Events)
@@ -2204,7 +2703,7 @@ func applyDecisionRule(result *DecisionResult, rule DecisionRule, opts *Options)
 			result.PolicyID = rule.ID
 		}
 		applyDecisionOutcome(result, rule)
-		applyThenExpressions(result, rule.Then)
+		applyThenExpressions(result, rule.Then, vars, opts)
 		for _, action := range decisionActionsFrom(rule.Then, "action") {
 			result.Actions = append(result.Actions, action)
 			if opts != nil && opts.DecisionActions != nil {
@@ -2433,40 +2932,52 @@ func firstNonEmptyDecisionMap(a, b, c map[string]any) map[string]any {
 	return nil
 }
 
-func applyThenExpressions(result *DecisionResult, then map[string]any) {
+func applyThenExpressions(result *DecisionResult, then map[string]any, vars map[string]any, opts *Options) {
 	raw := then["$expr"]
 	switch x := raw.(type) {
 	case nil:
-		return
 	case []any:
 		for _, item := range x {
-			applyThenExpression(result, item)
+			applyThenExpression(result, item, vars, opts)
 		}
 	case []map[string]any:
 		for _, item := range x {
-			applyThenExpression(result, item)
+			applyThenExpression(result, item, vars, opts)
 		}
 	default:
-		applyThenExpression(result, x)
+		applyThenExpression(result, x, vars, opts)
+	}
+	// then { score 10 } / then { score = expr } shapes that normalize to a
+	// plain score entry rather than a $expr statement.
+	switch score := then["score"].(type) {
+	case nil:
+	case map[string]any:
+		if expr := scalarString(firstNonNil(score["$expr"], score["expr"])); expr != "" {
+			if !applyScoreAssignment(result, expr, vars, opts) {
+				applyScoreAssignment(result, "score = "+expr, vars, opts)
+			}
+		}
+	case string:
+		if score != "" {
+			if !applyScoreAssignment(result, score, vars, opts) {
+				applyScoreAssignment(result, "score = "+score, vars, opts)
+			}
+		}
+	default:
+		if n, ok := numericFloat(score); ok {
+			result.Score = n
+		}
+	}
+	if outcome := blockBodyMap(then["outcome"]); len(outcome) > 0 {
+		if raw, ok := outcome["$expr"]; ok {
+			applyThenExpressions(result, map[string]any{"$expr": raw}, vars, opts)
+		}
 	}
 }
 
-func applyThenExpression(result *DecisionResult, item any) {
+func applyThenExpression(result *DecisionResult, item any, vars map[string]any, opts *Options) {
 	expr := scalarString(lookupExpr(item))
-	if !strings.HasPrefix(expr, "score") {
-		return
-	}
-	rest := strings.TrimSpace(strings.TrimPrefix(expr, "score"))
-	if !strings.HasPrefix(rest, "+=") {
-		return
-	}
-	value := strings.TrimSpace(strings.TrimPrefix(rest, "+="))
-	if value == "" || strings.ContainsAny(value, " \t\r\n") {
-		return
-	}
-	if n, ok := numericFloat(parseInlineNumber(value)); ok {
-		result.Score += n
-	}
+	applyScoreAssignment(result, expr, vars, opts)
 }
 
 func decisionActionsFrom(then map[string]any, key string) []DecisionAction {
@@ -2516,12 +3027,28 @@ func decisionActionFrom(item any) (DecisionAction, bool) {
 	return DecisionAction{Name: name, Params: body}, true
 }
 
-func evaluateDecisionRank(program *DecisionProgram, decision string, vars, input map[string]any, opts *Options, result *DecisionResult, explain bool) *DecisionRank {
+type rankingCandidateScore struct {
+	candidate DecisionCandidate
+	index     int
+	base      float64
+	raw       []float64
+	hasRaw    []bool
+	custom    float64
+	hasCustom bool
+	score     float64
+	explain   []RankingMetricExplanation
+}
+
+// evaluateDecisionRank returns the top-K ranked candidates (K from the
+// ranking selection, default 1), best first.
+func evaluateDecisionRank(ctx context.Context, program *DecisionProgram, decision string, vars, input map[string]any, opts *Options, result *DecisionResult, explain bool, maxCandidates int) []DecisionRank {
 	ranking := program.Rankings[decision]
 	if ranking == nil {
 		return nil
 	}
-	ctx := context.Background()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	candidates, iterator, err := candidateSourceFor(ctx, program, ranking, input, opts)
 	if err != nil {
 		result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: ranking.Span})
@@ -2530,14 +3057,22 @@ func evaluateDecisionRank(program *DecisionProgram, decision string, vars, input
 	if iterator != nil {
 		defer iterator.Close()
 	}
-	var best *DecisionRank
+	var scored []*rankingCandidateScore
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: fmt.Sprintf("ranking cancelled: %v", err), Span: ranking.Span})
+			break
+		}
 		candidate, ok, err := nextRankingCandidate(ctx, candidates, i, iterator)
 		if err != nil {
 			result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: ranking.Span})
 			break
 		}
 		if !ok {
+			break
+		}
+		if maxCandidates > 0 && i >= maxCandidates {
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: fmt.Sprintf("%v: ranking %q examined more than %d candidates", ErrDecisionBudgetExceeded, ranking.ID, maxCandidates), Span: ranking.Span})
 			break
 		}
 		candidateVars := cloneStringAny(vars)
@@ -2570,7 +3105,7 @@ func evaluateDecisionRank(program *DecisionProgram, decision string, vars, input
 		if !pass {
 			continue
 		}
-		score, ok, err := scoreCandidate(candidate, ranking, input, opts)
+		entry, ok, err := rawCandidateScore(candidate, ranking, input, opts)
 		if err != nil {
 			result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: ranking.Span})
 			continue
@@ -2578,20 +3113,245 @@ func evaluateDecisionRank(program *DecisionProgram, decision string, vars, input
 		if !ok {
 			continue
 		}
+		entry.index = i
+		scored = append(scored, entry)
+	}
+	if len(scored) == 0 {
+		return nil
+	}
+	finalizeRankingScores(scored, ranking, explain || ranking.ExplainPerMetric)
+	sort.SliceStable(scored, func(i, j int) bool {
+		return rankingLess(scored[i], scored[j], ranking)
+	})
+	topK := ranking.TopK
+	if topK <= 0 {
+		topK = 1
+	}
+	if topK > len(scored) {
+		topK = len(scored)
+	}
+	ranks := make([]DecisionRank, 0, topK)
+	for _, entry := range scored[:topK] {
 		if explain {
-			result.Explain = append(result.Explain, DecisionTrace{Status: "candidate_score", Candidate: candidate.ID, CandidateScore: floatPtr(score)})
+			result.Explain = append(result.Explain, DecisionTrace{Status: "candidate_score", Candidate: entry.candidate.ID, CandidateScore: floatPtr(entry.score)})
 		}
-		rank := &DecisionRank{ID: candidate.ID, Score: score, Facts: candidate.Facts}
-		if best == nil || rank.Score > best.Score {
-			best = rank
+		ranks = append(ranks, DecisionRank{
+			ID:          entry.candidate.ID,
+			Score:       entry.score,
+			Facts:       entry.candidate.Facts,
+			Explanation: entry.explain,
+		})
+	}
+	if explain && len(ranks) > 0 {
+		result.Explain = append(result.Explain, DecisionTrace{Status: "ranked", Candidate: ranks[0].ID, Message: fmt.Sprintf("score %.4f", ranks[0].Score)})
+	}
+	return ranks
+}
+
+// rawCandidateScore computes the un-normalized parts of a candidate score.
+func rawCandidateScore(candidate DecisionCandidate, ranking *RankingDefinition, input map[string]any, opts *Options) (*rankingCandidateScore, bool, error) {
+	entry := &rankingCandidateScore{candidate: candidate}
+	if opts != nil && opts.DecisionRankers != nil {
+		if scorer := opts.DecisionRankers[ranking.ID]; scorer != nil {
+			score, ok, err := scorer(candidate, ranking, input)
+			entry.custom, entry.hasCustom = score, true
+			return entry, ok, err
 		}
 	}
-	if best != nil {
-		if explain {
-			result.Explain = append(result.Explain, DecisionTrace{Status: "ranked", Candidate: best.ID, Message: fmt.Sprintf("score %.4f", best.Score)})
+	provider := providerFacts(candidate)
+	lookupProvider := func(path string) (float64, bool) {
+		if path == "" {
+			return 0, false
+		}
+		if !strings.HasPrefix(path, "provider.") && path != "provider" {
+			path = "provider." + path
+		}
+		return numericFloat(lookup(map[string]any{"provider": provider}, path))
+	}
+	if n, ok := lookupProvider(ranking.PriorityPath); ok {
+		entry.base += n
+	}
+	if n, ok := lookupProvider(ranking.CostPath); ok {
+		entry.base -= n
+	}
+	entry.raw = make([]float64, len(ranking.Scores))
+	entry.hasRaw = make([]bool, len(ranking.Scores))
+	for i, metric := range ranking.Scores {
+		if n, ok := lookupProvider(metric.Metric); ok {
+			entry.raw[i], entry.hasRaw[i] = n, true
 		}
 	}
-	return best
+	return entry, true, nil
+}
+
+// finalizeRankingScores applies normalization and weights. Declared-range
+// min_max clamps to [0,1]; candidate-relative min_max/z_score use the
+// eligible candidate population (a constant metric contributes 0).
+func finalizeRankingScores(scored []*rankingCandidateScore, ranking *RankingDefinition, explain bool) {
+	type stats struct{ min, max, mean, std float64 }
+	metricStats := make([]stats, len(ranking.Scores))
+	for i := range ranking.Scores {
+		var values []float64
+		for _, entry := range scored {
+			if i < len(entry.hasRaw) && entry.hasRaw[i] {
+				values = append(values, entry.raw[i])
+			}
+		}
+		if len(values) == 0 {
+			continue
+		}
+		st := stats{min: values[0], max: values[0]}
+		for _, v := range values {
+			if v < st.min {
+				st.min = v
+			}
+			if v > st.max {
+				st.max = v
+			}
+			st.mean += v
+		}
+		st.mean /= float64(len(values))
+		var variance float64
+		for _, v := range values {
+			variance += (v - st.mean) * (v - st.mean)
+		}
+		st.std = math.Sqrt(variance / float64(len(values)))
+		metricStats[i] = st
+	}
+	for _, entry := range scored {
+		if entry.hasCustom {
+			entry.score = entry.custom
+			continue
+		}
+		score := entry.base
+		for i, metric := range ranking.Scores {
+			if i >= len(entry.hasRaw) || !entry.hasRaw[i] {
+				continue
+			}
+			raw := entry.raw[i]
+			normalized := raw
+			switch metric.NormalizeMode {
+			case "min_max":
+				lo, hi := metricStats[i].min, metricStats[i].max
+				if metric.HasNormalizeRange {
+					lo, hi = metric.NormalizeMin, metric.NormalizeMax
+				}
+				if hi > lo {
+					normalized = (raw - lo) / (hi - lo)
+					if metric.HasNormalizeRange {
+						if normalized < 0 {
+							normalized = 0
+						}
+						if normalized > 1 {
+							normalized = 1
+						}
+					}
+				} else {
+					normalized = 0
+				}
+			case "z_score":
+				if metricStats[i].std > 0 {
+					normalized = (raw - metricStats[i].mean) / metricStats[i].std
+				} else {
+					normalized = 0
+				}
+			}
+			contribution := normalized * metric.Weight
+			score += contribution
+			if explain {
+				entry.explain = append(entry.explain, RankingMetricExplanation{
+					Metric:       metric.Metric,
+					Raw:          raw,
+					Normalized:   normalized,
+					Weight:       metric.Weight,
+					Contribution: contribution,
+					Mode:         metric.NormalizeMode,
+				})
+			}
+		}
+		entry.score = score
+	}
+}
+
+// rankingLess orders by score descending, then declared tie-breaks, then
+// candidate ID, then input order: fully deterministic.
+func rankingLess(a, b *rankingCandidateScore, ranking *RankingDefinition) bool {
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	for _, spec := range ranking.TieBreak {
+		fields := strings.Fields(spec)
+		if len(fields) == 0 {
+			continue
+		}
+		path := fields[0]
+		desc := len(fields) > 1 && fields[1] == "desc"
+		va := tieBreakValue(a, path)
+		vb := tieBreakValue(b, path)
+		cmp := compareTieValues(va, vb)
+		if cmp != 0 {
+			if desc {
+				return cmp > 0
+			}
+			return cmp < 0
+		}
+	}
+	if a.candidate.ID != b.candidate.ID {
+		return a.candidate.ID < b.candidate.ID
+	}
+	return a.index < b.index
+}
+
+func tieBreakValue(entry *rankingCandidateScore, path string) any {
+	switch path {
+	case "id":
+		return entry.candidate.ID
+	case "score":
+		return entry.score
+	}
+	provider := providerFacts(entry.candidate)
+	if v := lookup(map[string]any{"provider": provider}, path); v != nil {
+		return v
+	}
+	if !strings.HasPrefix(path, "provider.") {
+		if v := lookup(map[string]any{"provider": provider}, "provider."+path); v != nil {
+			return v
+		}
+	}
+	return lookup(entry.candidate.Facts, path)
+}
+
+func compareTieValues(a, b any) int {
+	if a == nil && b == nil {
+		return 0
+	}
+	if a == nil {
+		return 1 // missing values sort last in ascending order
+	}
+	if b == nil {
+		return -1
+	}
+	if af, ok := numericFloat(a); ok {
+		if bf, ok := numericFloat(b); ok {
+			switch {
+			case af < bf:
+				return -1
+			case af > bf:
+				return 1
+			default:
+				return 0
+			}
+		}
+	}
+	as, bs := fmt.Sprint(a), fmt.Sprint(b)
+	switch {
+	case as < bs:
+		return -1
+	case as > bs:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func candidateSourceFor(ctx context.Context, program *DecisionProgram, ranking *RankingDefinition, input map[string]any, opts *Options) ([]DecisionCandidate, DecisionRecordIterator, error) {
@@ -2637,29 +3397,12 @@ func candidatesForInput(input map[string]any) []DecisionCandidate {
 }
 
 func scoreCandidate(candidate DecisionCandidate, ranking *RankingDefinition, input map[string]any, opts *Options) (float64, bool, error) {
-	if opts != nil && opts.DecisionRankers != nil {
-		if scorer := opts.DecisionRankers[ranking.ID]; scorer != nil {
-			return scorer(candidate, ranking, input)
-		}
+	entry, ok, err := rawCandidateScore(candidate, ranking, input, opts)
+	if err != nil || !ok {
+		return 0, ok, err
 	}
-	score := 0.0
-	provider := providerFacts(candidate)
-	if ranking.PriorityPath != "" {
-		if n, ok := numericFloat(lookup(map[string]any{"provider": provider}, ranking.PriorityPath)); ok {
-			score += n
-		}
-	}
-	if ranking.CostPath != "" {
-		if n, ok := numericFloat(lookup(map[string]any{"provider": provider}, ranking.CostPath)); ok {
-			score -= n
-		}
-	}
-	for _, metric := range ranking.Scores {
-		if n, ok := numericFloat(lookup(map[string]any{"provider": provider}, metric.Metric)); ok {
-			score += n * metric.Weight
-		}
-	}
-	return score, true, nil
+	finalizeRankingScores([]*rankingCandidateScore{entry}, ranking, false)
+	return entry.score, true, nil
 }
 
 func providerFacts(candidate DecisionCandidate) map[string]any {
@@ -2891,17 +3634,104 @@ func hasErrorDiagnostics(diags []Diagnostic) bool {
 	return false
 }
 
+func sortedDecisionIDs(m map[string]*DecisionDefinition) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedRankingIDs(m map[string]*RankingDefinition) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedDatasetIDs(m map[string]*DatasetDefinition) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedContractIDs(m map[string]*DecisionContract) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedBundleIDs(m map[string]*DecisionBundle) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedReleaseIDs(m map[string]*DecisionRelease) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedCatalogIDs(m map[string]map[string]map[string]any) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedGateIDs(m map[string]*DecisionGateDefinition) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedBoolMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func validateDecisionProgram(prog *DecisionProgram) []Diagnostic {
 	if prog == nil {
 		return nil
 	}
 	var diags []Diagnostic
-	for id, d := range prog.Decisions {
+	for _, id := range sortedDecisionIDs(prog.Decisions) {
+		d := prog.Decisions[id]
 		if d == nil {
 			continue
 		}
 		if !isDecisionStrategy(d.Strategy) {
 			diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("decision %q uses invalid strategy %q", id, d.Strategy), Span: d.Span})
+		}
+		if d.Metadata != nil {
+			if raw := scalarString(d.Metadata["hit_policy"]); raw != "" && normalizeHitPolicy(raw) == "" {
+				diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("decision %q uses invalid hit_policy %q", id, raw), Span: d.Span})
+			}
 		}
 		if d.Metadata == nil || d.Metadata["explicit_default"] != true {
 			diags = append(diags, Diagnostic{Severity: "warning", Message: fmt.Sprintf("decision %q has no explicit default", id), Span: d.Span})
@@ -2911,7 +3741,11 @@ func validateDecisionProgram(prog *DecisionProgram) []Diagnostic {
 		conditionSpans := map[string]Span{}
 		catchAllSeen := false
 		catchAllRule := ""
-		for _, rule := range d.Rules {
+		orderedRules := d.Rules
+		if hitPolicyOf(d) == "first" || d.Strategy == "first_match" {
+			orderedRules = declarationOrder(d.Rules)
+		}
+		for _, rule := range orderedRules {
 			if rule.ID != "" {
 				if first, ok := seen[rule.ID]; ok {
 					diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("decision %q has duplicate rule %q", id, rule.ID), Span: first})
@@ -2922,7 +3756,7 @@ func validateDecisionProgram(prog *DecisionProgram) []Diagnostic {
 			if rule.Phase != "" && !isDecisionPhase(rule.Phase) {
 				diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("decision %q rule %q uses invalid phase %q", id, rule.ID, rule.Phase), Span: rule.Span})
 			}
-			if firstNonEmpty(d.Strategy, "deny_overrides") == "first_match" {
+			if hitPolicyOf(d) == "first" || firstNonEmpty(d.Strategy, "deny_overrides") == "first_match" {
 				if catchAllSeen {
 					diags = append(diags, Diagnostic{Severity: "warning", Message: fmt.Sprintf("decision %q rule %q is unreachable after catch-all rule %q", id, rule.ID, catchAllRule), Span: rule.Span})
 				}
@@ -2959,15 +3793,34 @@ func validateDecisionProgram(prog *DecisionProgram) []Diagnostic {
 		}
 		diags = append(diags, validateDecisionRuleAnalysis(id, d, prog)...)
 	}
-	for id, ranking := range prog.Rankings {
+	for _, id := range sortedRankingIDs(prog.Rankings) {
+		ranking := prog.Rankings[id]
 		if prog.Decisions[id] == nil {
 			diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("ranking %q has no matching decision", id), Span: ranking.Span})
 		}
 		if ranking.Dataset != "" && prog.Datasets[ranking.Dataset] == nil {
 			diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("ranking %q references unknown dataset %q", id, ranking.Dataset), Span: ranking.Span})
 		}
+		switch ranking.Selection {
+		case "", "best", "highest_score", "weighted":
+		default:
+			probe := &RankingDefinition{}
+			applyRankingSelection(probe, ranking.Selection)
+			if probe.TopK <= 0 {
+				diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("ranking %q uses invalid selection %q", id, ranking.Selection), Span: ranking.Span})
+			}
+		}
+		if ranking.TopK < 0 {
+			diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("ranking %q top_k must be positive", id), Span: ranking.Span})
+		}
+		for _, score := range ranking.Scores {
+			if score.NormalizeMode != "" && score.NormalizeMode != "min_max" && score.NormalizeMode != "z_score" {
+				diags = append(diags, Diagnostic{Severity: "error", Message: fmt.Sprintf("ranking %q score %q uses invalid normalize mode %q", id, score.ID, score.NormalizeMode), Span: ranking.Span})
+			}
+		}
 	}
-	for id, dataset := range prog.Datasets {
+	for _, id := range sortedDatasetIDs(prog.Datasets) {
+		dataset := prog.Datasets[id]
 		if dataset == nil {
 			continue
 		}
@@ -3005,12 +3858,35 @@ func validateDecisionProgram(prog *DecisionProgram) []Diagnostic {
 	}
 	diags = append(diags, validateDecisionBundlesAndReleases(prog)...)
 	diags = append(diags, validateDecisionDependencyCycles(prog)...)
+	sortDiagnosticsDeterministic(diags)
 	return diags
+}
+
+// sortDiagnosticsDeterministic orders diagnostics by span, then severity,
+// then message, so repeated validation of the same program is byte-identical.
+func sortDiagnosticsDeterministic(diags []Diagnostic) {
+	sort.SliceStable(diags, func(i, j int) bool {
+		a, b := diags[i], diags[j]
+		if a.Span.File != b.Span.File {
+			return a.Span.File < b.Span.File
+		}
+		if a.Span.Start.Line != b.Span.Start.Line {
+			return a.Span.Start.Line < b.Span.Start.Line
+		}
+		if a.Span.Start.Column != b.Span.Start.Column {
+			return a.Span.Start.Column < b.Span.Start.Column
+		}
+		if a.Severity != b.Severity {
+			return a.Severity < b.Severity
+		}
+		return a.Message < b.Message
+	})
 }
 
 func validateDecisionBundlesAndReleases(prog *DecisionProgram) []Diagnostic {
 	var diags []Diagnostic
-	for id, bundle := range prog.Bundles {
+	for _, id := range sortedBundleIDs(prog.Bundles) {
+		bundle := prog.Bundles[id]
 		if bundle == nil {
 			continue
 		}
@@ -3025,7 +3901,8 @@ func validateDecisionBundlesAndReleases(prog *DecisionProgram) []Diagnostic {
 			}
 		}
 	}
-	for id, release := range prog.Releases {
+	for _, id := range sortedReleaseIDs(prog.Releases) {
+		release := prog.Releases[id]
 		if release == nil {
 			continue
 		}
@@ -3049,7 +3926,8 @@ func validateDecisionBundlesAndReleases(prog *DecisionProgram) []Diagnostic {
 			}
 		}
 	}
-	for id, catalog := range prog.ReasonCodeCatalogs {
+	for _, id := range sortedCatalogIDs(prog.ReasonCodeCatalogs) {
+		catalog := prog.ReasonCodeCatalogs[id]
 		used := map[string]bool{}
 		if d := prog.Decisions[id]; d != nil {
 			for _, rule := range d.Rules {
@@ -3058,7 +3936,12 @@ func validateDecisionBundlesAndReleases(prog *DecisionProgram) []Diagnostic {
 				}
 			}
 		}
+		codes := make([]string, 0, len(catalog))
 		for code := range catalog {
+			codes = append(codes, code)
+		}
+		sort.Strings(codes)
+		for _, code := range codes {
 			if !used[code] {
 				diags = append(diags, Diagnostic{Severity: "warning", Message: fmt.Sprintf("decision %q reason code %q is unused", id, code)})
 			}
@@ -3099,7 +3982,13 @@ func validateDecisionDependencyCycles(prog *DecisionProgram) []Diagnostic {
 		visiting[id] = false
 		visited[id] = true
 	}
+	ids := make([]string, 0, len(graph))
 	for id := range graph {
+		sort.Strings(graph[id])
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
 		dfs(id, nil)
 	}
 	return diags
@@ -3143,7 +4032,7 @@ func validateDecisionRuleAnalysis(id string, d *DecisionDefinition, prog *Decisi
 			}
 		}
 	}
-	if scalarString(d.Metadata["hit_policy"]) == "unique" {
+	if hitPolicyOf(d) == "unique" {
 		for i := 0; i < len(d.Rules); i++ {
 			for j := i + 1; j < len(d.Rules); j++ {
 				if d.Rules[i].Effect != "" && d.Rules[j].Effect != "" && rulesMayOverlap(d.Rules[i], d.Rules[j]) {
@@ -3264,7 +4153,8 @@ func enumCoverageWarnings(id string, rules []DecisionRule, schema any) []Diagnos
 		}
 		seen[path][fmt.Sprint(value)] = true
 	}
-	for path, got := range seen {
+	for _, path := range sortedBoolMapKeys(seen) {
+		got := seen[path]
 		enum := asAnySlice(fields[path]["enum"])
 		if len(got) > 0 && len(got) < len(enum) {
 			diags = append(diags, Diagnostic{Severity: "warning", Message: fmt.Sprintf("decision %q does not cover all enum values for %s", id, path)})
@@ -3511,7 +4401,7 @@ func isDecisionStrategy(strategy string) bool {
 	case "", "deny_overrides", "allow_overrides", "first_match", "highest_priority", "all_must_pass", "collect_all":
 		return true
 	default:
-		return false
+		return isHitPolicy(strategy)
 	}
 }
 
@@ -3585,74 +4475,7 @@ func EvaluateDecisionScenario(program *DecisionProgram, scenario *DecisionScenar
 }
 
 func EvaluateDecisionBatch(program *DecisionProgram, decisionID string, cases []DecisionBatchCase, opts *Options) (*DecisionBatchReport, error) {
-	if program == nil {
-		return nil, fmt.Errorf("nil decision program")
-	}
-	if decisionID == "" {
-		return nil, fmt.Errorf("missing decision id")
-	}
-	report := &DecisionBatchReport{
-		DecisionID:         decisionID,
-		EffectCounts:       map[string]int{},
-		RuleHitCounts:      map[string]int{},
-		MatchedRuleCounts:  map[string]int{},
-		SelectedRuleCounts: map[string]int{},
-	}
-	for i, c := range cases {
-		id := c.ID
-		if id == "" {
-			id = fmt.Sprintf("case-%d", i+1)
-		}
-		appendDecisionBatchCase(report, program, decisionID, id, c.Input, c.Expect, opts)
-	}
-	report.HitRules = sortedMapKeys(report.RuleHitCounts)
-	report.UnhitRules = decisionUnhitRules(program, decisionID, report.RuleHitCounts)
-	return report, nil
-}
-
-func appendDecisionBatchCase(report *DecisionBatchReport, program *DecisionProgram, decisionID, id string, input, expect map[string]any, opts *Options) {
-	verbose := opts != nil && opts.Verbose
-	result, err := evaluateDecisionInternal(program, decisionID, input, opts, DecisionEvaluateOptions{Explain: true, ValidateInput: true, Verbose: verbose})
-	cr := DecisionBatchCaseResult{ID: id, Result: result, Passed: true}
-	if err != nil {
-		cr.Passed = false
-		cr.Diagnostics = append(cr.Diagnostics, Diagnostic{Severity: "error", Message: err.Error()})
-		report.Diagnostics = append(report.Diagnostics, cr.Diagnostics...)
-		report.FailedCount++
-		report.Cases = append(report.Cases, cr)
-		return
-	}
-	report.EffectCounts[result.Effect]++
-	for _, step := range result.Explain {
-		if step.RuleID == "" {
-			continue
-		}
-		switch step.Status {
-		case "matched":
-			report.MatchedRuleCounts[step.RuleID]++
-			report.RuleHitCounts[step.RuleID]++
-		case "selected":
-			report.SelectedRuleCounts[step.RuleID]++
-			report.RuleHitCounts[step.RuleID]++
-		}
-	}
-	cr.DefaultOnly = result.PolicyID == ""
-	if cr.DefaultOnly {
-		report.DefaultOnlyCount++
-		report.DefaultOnlyCases = append(report.DefaultOnlyCases, id)
-	}
-	cr.Diagnostics = append(cr.Diagnostics, result.Diagnostics...)
-	if !decisionBatchExpectationPassed(result, expect, &cr.Diagnostics) || len(result.Diagnostics) > 0 {
-		cr.Passed = false
-		report.FailedCount++
-	}
-	if !verbose {
-		result.Trace = nil
-		result.Explain = nil
-		result.ExplainGraph = nil
-	}
-	report.Diagnostics = append(report.Diagnostics, cr.Diagnostics...)
-	report.Cases = append(report.Cases, cr)
+	return EvaluateDecisionBatchContext(context.Background(), program, decisionID, cases, opts)
 }
 
 func EvaluateDecisionDataset(program *DecisionProgram, decisionID, datasetID string, opts *Options) (*DecisionBatchReport, error) {
@@ -3696,7 +4519,7 @@ func EvaluateDecisionDatasetContext(ctx context.Context, program *DecisionProgra
 		if id == "" {
 			id = fmt.Sprintf("case-%d", i+1)
 		}
-		appendDecisionBatchCase(report, program, decisionID, id, record.Facts, nil, opts)
+		aggregateDecisionBatchCase(report, evaluateDecisionBatchCase(ctx, program, decisionID, id, DecisionBatchCase{ID: id, Input: record.Facts}, opts, DecisionEvaluateOptions{Explain: true, ValidateInput: true, Verbose: opts != nil && opts.Verbose}), opts != nil && opts.Verbose)
 	}
 	report.HitRules = sortedMapKeys(report.RuleHitCounts)
 	report.UnhitRules = decisionUnhitRules(program, decisionID, report.RuleHitCounts)
@@ -3733,60 +4556,7 @@ func sortedMapKeys(m map[string]int) []string {
 }
 
 func CompareDecisionBatch(base, candidate *DecisionProgram, decisionID string, cases []DecisionBatchCase, opts *Options) (*DecisionCompareReport, error) {
-	compareCases := make([]DecisionBatchCase, 0, len(cases))
-	for _, c := range cases {
-		compareCases = append(compareCases, DecisionBatchCase{ID: c.ID, Input: c.Input})
-	}
-	baseReport, err := EvaluateDecisionBatch(base, decisionID, compareCases, opts)
-	if err != nil {
-		return nil, err
-	}
-	candidateReport, err := EvaluateDecisionBatch(candidate, decisionID, compareCases, opts)
-	if err != nil {
-		return nil, err
-	}
-	report := &DecisionCompareReport{
-		DecisionID:        decisionID,
-		EffectTransitions: map[string]int{},
-		BaseReport:        baseReport,
-		CandidateReport:   candidateReport,
-	}
-	max := len(baseReport.Cases)
-	if len(candidateReport.Cases) > max {
-		max = len(candidateReport.Cases)
-	}
-	for i := 0; i < max; i++ {
-		var baseCase, candCase DecisionBatchCaseResult
-		if i < len(baseReport.Cases) {
-			baseCase = baseReport.Cases[i]
-		}
-		if i < len(candidateReport.Cases) {
-			candCase = candidateReport.Cases[i]
-		}
-		id := firstNonEmpty(baseCase.ID, candCase.ID, fmt.Sprintf("case-%d", i+1))
-		cc := DecisionCompareCase{ID: id, Base: baseCase.Result, Candidate: candCase.Result}
-		if baseCase.Result != nil && candCase.Result != nil {
-			cc.EffectTransition = baseCase.Result.Effect + "->" + candCase.Result.Effect
-			cc.PolicyChanged = baseCase.Result.PolicyID != candCase.Result.PolicyID
-			cc.DiagnosticsDelta = len(candCase.Result.Diagnostics) - len(baseCase.Result.Diagnostics)
-			cc.Changed = baseCase.Result.Effect != candCase.Result.Effect || cc.PolicyChanged || cc.DiagnosticsDelta != 0
-			if cc.Changed {
-				report.ChangedCases = append(report.ChangedCases, id)
-				report.EffectTransitions[cc.EffectTransition]++
-			}
-			if cc.PolicyChanged {
-				report.PolicyChanges++
-			}
-		} else {
-			cc.Changed = true
-			report.ChangedCases = append(report.ChangedCases, id)
-		}
-		cc.Diagnostics = append(cc.Diagnostics, baseCase.Diagnostics...)
-		cc.Diagnostics = append(cc.Diagnostics, candCase.Diagnostics...)
-		report.Diagnostics = append(report.Diagnostics, cc.Diagnostics...)
-		report.Cases = append(report.Cases, cc)
-	}
-	return report, nil
+	return CompareDecisionBatchContext(context.Background(), base, candidate, decisionID, cases, opts)
 }
 
 func CompareDecisionDataset(base, candidate *DecisionProgram, decisionID, datasetID string, opts *Options) (*DecisionCompareReport, error) {
@@ -3822,17 +4592,28 @@ func CompareDecisionDatasetContext(ctx context.Context, base, candidate *Decisio
 		}
 		cases = append(cases, DecisionBatchCase{ID: record.ID, Input: record.Facts})
 	}
-	return CompareDecisionBatch(base, candidate, decisionID, cases, opts)
+	return CompareDecisionBatchContext(ctx, base, candidate, decisionID, cases, opts)
 }
 
 func EvaluateDecisionGates(program *DecisionProgram, bundleID string, opts *Options) (*DecisionGateReport, error) {
+	return evaluateDecisionGatesInternal(context.Background(), nil, program, bundleID, opts)
+}
+
+func evaluateDecisionGatesInternal(ctx context.Context, base, program *DecisionProgram, bundleID string, opts *Options) (*DecisionGateReport, error) {
 	if program == nil {
 		return nil, fmt.Errorf("nil decision program")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	report := &DecisionGateReport{BundleID: bundleID, Passed: true}
-	for _, gate := range program.Gates {
+	for _, gateID := range sortedGateIDs(program.Gates) {
+		gate := program.Gates[gateID]
 		if gate == nil {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return report, fmt.Errorf("decision gate evaluation cancelled: %w", err)
 		}
 		if bundleID != "" && gate.Bundle != "" && gate.Bundle != bundleID {
 			continue
@@ -3846,13 +4627,47 @@ func EvaluateDecisionGates(program *DecisionProgram, bundleID string, opts *Opti
 		if gate.Decision == "" || gate.Dataset == "" {
 			result.Passed = false
 			result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: fmt.Sprintf("gate %q requires decision and dataset", gate.ID), Span: gate.Span})
+		} else if len(gate.ForbidTransitions) > 0 && base == nil {
+			result.Passed = false
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: fmt.Sprintf("gate %q declares forbid_transitions %v but no base program was supplied; use EvaluateDecisionGatesWithBase", gate.ID, gate.ForbidTransitions), Span: gate.Span})
+			// Still evaluate the candidate batch so the report is useful.
+			batch, err := EvaluateDecisionDatasetContext(ctx, program, gate.Decision, gate.Dataset, opts)
+			result.Batch = batch
+			if err != nil {
+				result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: gate.Span})
+			}
 		} else {
-			batch, err := EvaluateDecisionDataset(program, gate.Decision, gate.Dataset, opts)
+			var batch *DecisionBatchReport
+			var err error
+			if len(gate.ForbidTransitions) > 0 {
+				// Load cases once and evaluate both programs on identical input.
+				cases, loadErr := loadDecisionDatasetCases(ctx, program, gate.Dataset, opts)
+				if loadErr != nil && base.Datasets[gate.Dataset] != nil {
+					cases, loadErr = loadDecisionDatasetCases(ctx, base, gate.Dataset, opts)
+				}
+				if loadErr != nil {
+					err = loadErr
+				} else {
+					var compare *DecisionCompareReport
+					compare, err = CompareDecisionBatchContext(ctx, base, program, gate.Decision, cases, opts)
+					if err == nil {
+						batch = compare.CandidateReport
+						for _, diag := range CheckForbiddenTransitions(compare, gate.ForbidTransitions) {
+							diag.Span = gate.Span
+							diag.Message = fmt.Sprintf("gate %q: %s", gate.ID, diag.Message)
+							result.Passed = false
+							result.Diagnostics = append(result.Diagnostics, diag)
+						}
+					}
+				}
+			} else {
+				batch, err = EvaluateDecisionDatasetContext(ctx, program, gate.Decision, gate.Dataset, opts)
+			}
 			result.Batch = batch
 			if err != nil {
 				result.Passed = false
 				result.Diagnostics = append(result.Diagnostics, Diagnostic{Severity: "error", Message: err.Error(), Span: gate.Span})
-			} else {
+			} else if batch != nil {
 				passedCases := len(batch.Cases) - batch.FailedCount
 				passRate := 1.0
 				if len(batch.Cases) > 0 {
@@ -3887,7 +4702,32 @@ func EvaluateDecisionGates(program *DecisionProgram, bundleID string, opts *Opti
 	if bundleID != "" && len(report.Results) == 0 {
 		report.Diagnostics = append(report.Diagnostics, Diagnostic{Severity: "warning", Message: fmt.Sprintf("bundle %q has no decision gates", bundleID)})
 	}
+	sortDiagnosticsDeterministic(report.Diagnostics)
 	return report, nil
+}
+
+func loadDecisionDatasetCases(ctx context.Context, program *DecisionProgram, datasetID string, opts *Options) ([]DecisionBatchCase, error) {
+	it, err := OpenDecisionDataset(ctx, program, datasetID, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var cases []DecisionBatchCase
+	for i := 0; ; i++ {
+		record, ok, err := it.Next(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		id := record.ID
+		if id == "" {
+			id = fmt.Sprintf("case-%d", i+1)
+		}
+		cases = append(cases, DecisionBatchCase{ID: id, Input: record.Facts})
+	}
+	return cases, nil
 }
 
 func EvaluateDecisionPlatform(program *DecisionProgram, req DecisionPlatformRequest, opts *Options) (*DecisionPlatformReport, error) {
@@ -4034,7 +4874,19 @@ func decisionBundleFor(program *DecisionProgram, decisionID string) string {
 }
 
 func CounterfactualDecision(program *DecisionProgram, decisionID string, input map[string]any, opts *Options) (*DecisionResult, error) {
-	result, err := EvaluateDecision(program, decisionID, input, opts)
+	return CounterfactualDecisionContext(context.Background(), program, decisionID, input, opts)
+}
+
+// CounterfactualDecisionContext suggests input changes that flip the outcome.
+// Every suggestion is verified by re-evaluating the decision with the change
+// applied; unverified suggestions are dropped. Fields declared immutable
+// (decision metadata, input immutable_fields, or schema immutable/read_only)
+// are never suggested.
+func CounterfactualDecisionContext(ctx context.Context, program *DecisionProgram, decisionID string, input map[string]any, opts *Options) (*DecisionResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := EvaluateDecisionContext(ctx, program, decisionID, input, opts)
 	if err != nil {
 		return result, err
 	}
@@ -4044,20 +4896,27 @@ func CounterfactualDecision(program *DecisionProgram, decisionID string, input m
 	}
 	vars := decisionVars(program, input)
 	if params, _ := resolveDecisionParams(def.Params, input); len(params) > 0 {
+		vars = cloneStringAny(vars)
 		vars["param"] = params
 	}
-	for _, rule := range def.Rules {
+	immutable := immutableDecisionFields(program, decisionID, input)
+	for _, rule := range declarationOrder(def.Rules) {
+		if len(result.Counterfactuals) >= 3 {
+			break
+		}
 		if traceHasRuleStatus(result.Explain, rule.ID, "matched") {
 			continue
 		}
 		for _, expr := range conditionExprs(rule.Condition) {
-			if suggestion, ok := counterfactualFromExpr(rule.ID, expr, vars); ok {
+			suggestion, ok := counterfactualFromExpr(rule.ID, expr, vars)
+			if !ok || isImmutablePath(suggestion.Path, immutable) {
+				continue
+			}
+			if verifyCounterfactual(ctx, program, decisionID, input, suggestion, result.Effect, opts) {
+				suggestion.Reason += " (verified: outcome flips)"
 				result.Counterfactuals = append(result.Counterfactuals, suggestion)
 				break
 			}
-		}
-		if len(result.Counterfactuals) >= 3 {
-			break
 		}
 	}
 	return result, nil
@@ -4070,6 +4929,8 @@ func DecisionResultObservation(result *DecisionResult, input map[string]any, opt
 	payload, _ := json.Marshal(input)
 	sum := sha256.Sum256(payload)
 	obs := DecisionObservation{
+		ProgramHash:      result.ProgramHash,
+		ProgramVersion:   result.ProgramVersion,
 		DecisionID:       result.DecisionID,
 		Effect:           result.Effect,
 		PolicyID:         result.PolicyID,
@@ -4121,7 +4982,18 @@ func counterfactualFromExpr(ruleID, expr string, vars map[string]any) (DecisionC
 		target := expected
 		switch strings.TrimSpace(op) {
 		case "!=":
-			target = fmt.Sprintf("not %v", expected)
+			switch v := expected.(type) {
+			case bool:
+				target = !v
+			case string:
+				target = v + "-changed"
+			default:
+				if n, ok := numericFloat(expected); ok {
+					target = n + 1
+				} else {
+					return DecisionCounterfactual{}, false
+				}
+			}
 		case ">":
 			if n, ok := numericFloat(expected); ok {
 				target = n + 1

@@ -19,21 +19,23 @@ func runServe(args []string) error {
 	fs.SetOutput(os.Stderr)
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	maxBody := fs.Int64("max-body-bytes", bcl.DefaultDecisionRequestLimit, "maximum JSON request body size")
+	caps := addCapabilityFlags(fs, true, true)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return errors.New("serve requires one BCL decision file")
 	}
+	caps.capture(fs)
 	path := fs.Arg(0)
-	program, err := compileDecision(path)
+	program, err := compileDecisionWithCaps(path, caps)
 	if err != nil {
 		return err
 	}
 	if *maxBody <= 0 {
 		return errors.New("max-body-bytes must be positive")
 	}
-	service := bcl.NewDecisionService(program, decisionCompileOptions(path))
+	service := bcl.NewDecisionService(program, decisionCompileOptionsWithCaps(path, caps))
 	server := &http.Server{
 		Addr:              *addr,
 		Handler:           service.HandlerWithOptions(bcl.DecisionHTTPOptions{MaxRequestBytes: *maxBody}),

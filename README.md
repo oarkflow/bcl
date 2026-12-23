@@ -10,7 +10,9 @@ datasets and gates — for policy that belongs in a reviewable file rather than 
 code.
 
 It has one third-party dependency, no cgo, and ships a language server and a
-VS Code extension.
+VS Code extension (in [`editors/vscode`](editors/vscode)). Documentation lives
+in [`docs/`](docs/README.md); runnable examples in
+[`examples/next`](examples/next/README.md).
 
 ```bcl
 # A comment, preserved by the formatter.
@@ -77,10 +79,16 @@ encoding, filesystem and network reach are each off or bounded by default. See
 
 | Command | What it does |
 | --- | --- |
-| `bcl fmt [-w] [-l] [-indent n] [-tabs] [path…]` | Format files or a whole directory. `-l` lists what differs; `-canonical` rewrites from the AST instead |
-| `bcl lint <file>` | Diagnostics only |
-| `bcl validate [-strict] <file\|dir>` | Validation, including schemas and cross-references |
-| `bcl compile [-out x.json] <file\|dir>` | Normalized JSON |
+| `bcl version` / `bcl --version` | CLI version |
+| `bcl init [dir]` | Scaffold a project with starter document and README |
+| `bcl check [path…]` | CI gate: format check + validate + in-language tests |
+| `bcl get <path> <file>` | Print the compiled value at a dotted path (`eval` is an alias) |
+| `bcl convert -to json\|yaml\|toml\|bcl <file>` | Convert between BCL, JSON, YAML and TOML (output) |
+| `bcl codes [BCL0100]` | List or explain diagnostic codes |
+| `bcl fmt [-w] [-l] [--check] [-indent n] [-tabs] [path…]` | Format files or a whole directory. `-l` lists what differs; `--check` also exits nonzero; `-canonical` rewrites from the AST instead |
+| `bcl lint [--json] <file>` | Diagnostics only |
+| `bcl validate [-strict] [--json] <file\|dir\|->` | Validation, including schemas and cross-references; `-` reads stdin |
+| `bcl compile [-out x.json] <file\|dir\|->` | Normalized JSON |
 | `bcl explain [-input in.json] <file>` | Why the document resolves the way it does |
 | `bcl simulate -input in.json <file>` | Evaluate against sample input |
 | `bcl test [-json] <file>` | Run `test` blocks |
@@ -100,6 +108,11 @@ Decision commands return success for either an `allow` or `deny`. Batch cases
 with failed expectations, rejected gates, and comparisons with
 `--fail-on-change` return a nonzero status for CI. JSON output has a stable
 `schema_version` envelope. Each subcommand prints its accepted flags in its usage text.
+
+Commands that compile or evaluate accept explicit `-allow-env` and
+`-allow-time` capability flags; defaults preserve each command's historical
+behaviour and are tabled in the [CLI reference](docs/cli.md). Pass
+`-allow-env=false` to deny. The Go library denies both by default.
 
 For a complete runnable CLI and HTTP walkthrough, start with
 [`examples/decision_workflows`](examples/decision_workflows/README.md). It
@@ -148,22 +161,24 @@ promotion, and rollback. Its storage and identity are interfaces. It includes
 an in-memory store for local use and a `database/sql` PostgreSQL store and
 schema for hosted or self-hosted deployments; applications supply their
 PostgreSQL driver and identity provider. See
-[`controlplane/README.md`](controlplane/README.md). Python and TypeScript
-clients for the decision HTTP API are in [`sdk`](sdk).
+[`controlplane/README.md`](controlplane/README.md).
 
 ## Editor support
 
-The VS Code extension lives in [`editors/vscode`](editors/vscode): diagnostics,
-completion, hover, go-to-definition, references, rename, symbols, semantic
-tokens, formatting (document, selection, and whole folders), and code actions.
+The VS Code extension lives in [`editors/vscode`](editors/vscode): syntax
+highlighting and snippets for `.bcl`/`.schema` files, plus language-server
+diagnostics, completion, hover, go-to-definition, references, rename, symbols,
+semantic tokens, formatting, code actions and signature help.
 
 ```sh
-make install-extension     # build the server and CLI, link the extension, reload
+make install-extension     # build the server and CLI, compile and link the extension
 ```
 
-It works in any window, not only a checkout of this repository: the language
-server and CLI binaries are bundled with the extension. Any editor that speaks
-LSP can run `bcl-lsp` directly.
+`make install-extension` bundles the `bcl` and `bcl-lsp` binaries it builds
+under `editors/vscode/bin/<os>-<arch>/`, so the linked extension works in any
+window on that platform; otherwise set `bcl.serverPath`/`bcl.cliPath` or put
+the binaries on `PATH`. Any editor that speaks LSP can run `bcl-lsp --stdio`
+directly (`bcl-lsp --version` prints its version).
 
 ## Formatting
 
@@ -191,8 +206,9 @@ It beats the editor's own tab settings, because formatting is shared output. A
 Every diagnostic carries a stable code — `error[BCL0100]: duplicate block a.x` —
 so tooling can suppress, explain, or fix a class of problem without matching on
 message text. Codes are grouped by the stage that reports them (parsing,
-references, schemas, expressions, capabilities, modules, decisions, hygiene) and
-listed in [`codes.go`](codes.go).
+references, schemas, expressions, capabilities, modules, decisions, hygiene),
+listed in [`codes.go`](codes.go), and explained by `bcl codes` /
+`bcl explain BCL0100`.
 
 ## Limits
 
@@ -210,5 +226,9 @@ go test . ./cmd/bcl-lsp -run XXX -bench . -benchtime 100x        # benchmarks
 go run ./cmd/bcl fmt -w .                                        # format BCL sources
 ```
 
-CI runs all of this on Linux, macOS and Windows; see
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+CI (`.github/workflows/ci.yml`) runs vet, tests, race tests (Linux/macOS), a
+BCL format check and `bcl check examples/next` on Linux, macOS and Windows.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md);
+BCL is MIT-licensed ([`LICENSE`](LICENSE)). Documents declare
+`bcl { version "1.0" }`; see the [migration guide](docs/migration.md) for
+versioning and edition 2. Runnable edition-2 examples are in `examples/edition2/`.

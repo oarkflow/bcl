@@ -5,14 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,6 +33,12 @@ func Export(n *Normalized, opts ExportOptions) ([]byte, error) {
 	switch opts.Format {
 	case "yaml", "yml":
 		return MarshalYAML(v), nil
+	case "toml":
+		m, ok := v.(map[string]any)
+		if !ok {
+			m = normalizedMap(n)
+		}
+		return MarshalTOML(m)
 	default:
 		return json.MarshalIndent(v, "", "  ")
 	}
@@ -106,11 +111,52 @@ func bclSchemaToJSONSchema(name string, raw any) map[string]any {
 
 func bclFieldToJSONSchema(field map[string]any) map[string]any {
 	out := map[string]any{}
-	typ := jsonSchemaTypeName(scalarString(field["type"]))
+	applyJSONSchemaType(out, scalarString(field["type"]))
 	if nullable, _ := field["nullable"].(bool); nullable {
-		out["type"] = []string{typ, "null"}
-	} else if typ != "" && typ != "any" {
-		out["type"] = typ
+		switch t := out["type"].(type) {
+		case string:
+			out["type"] = []string{t, "null"}
+		case []string:
+			out["type"] = append(t, "null")
+		case nil:
+			if ref, ok := out["$ref"]; ok {
+				delete(out, "$ref")
+				out["anyOf"] = []any{map[string]any{"$ref": ref}, map[string]any{"type": "null"}}
+			}
+		}
+	}
+	if dep, ok := field["dependent_required"]; ok {
+		out["dependentRequired"] = dep
+	}
+	if pp, ok := field["pattern_properties"]; ok {
+		out["patternProperties"] = pp
+	}
+	for _, comp := range []struct{ from, to string }{
+		{"all_of", "allOf"}, {"any_of", "anyOf"}, {"one_of", "oneOf"},
+	} {
+		if names := stringList(field[comp.from]); len(names) > 0 {
+			refs := make([]any, len(names))
+			for i, name := range names {
+				refs[i] = jsonSchemaRefOrType(name)
+			}
+			out[comp.to] = refs
+		}
+	}
+	if name := scalarString(field["not"]); name != "" {
+		out["not"] = jsonSchemaRefOrType(name)
+	}
+	if name := scalarString(field["if"]); name != "" {
+		out["if"] = jsonSchemaRefOrType(name)
+	}
+	if name := scalarString(field["then"]); name != "" {
+		out["then"] = jsonSchemaRefOrType(name)
+	}
+	if name := scalarString(field["else"]); name != "" {
+		out["else"] = jsonSchemaRefOrType(name)
+	}
+	if deprecated := scalarString(field["deprecated"]); deprecated != "" {
+		out["deprecated"] = true
+		out["x-bcl-deprecated"] = deprecated
 	}
 	copySchemaKey(out, field, "title", "title")
 	copySchemaKey(out, field, "description", "description")
@@ -140,17 +186,23 @@ func bclFieldToJSONSchema(field map[string]any) map[string]any {
 		out["$ref"] = "#/components/schemas/" + ref
 	}
 	if itemType := scalarString(field["items"]); itemType != "" {
-		out["items"] = map[string]any{"type": jsonSchemaTypeName(itemType)}
+		itemSchema := map[string]any{}
+		applyJSONSchemaType(itemSchema, itemType)
+		out["items"] = itemSchema
 	}
 	if xs := stringList(field["prefix_items"]); len(xs) > 0 {
 		items := make([]any, 0, len(xs))
 		for _, itemType := range xs {
-			items = append(items, map[string]any{"type": jsonSchemaTypeName(itemType)})
+			itemSchema := map[string]any{}
+			applyJSONSchemaType(itemSchema, itemType)
+			items = append(items, itemSchema)
 		}
 		out["prefixItems"] = items
 	}
 	if contains := scalarString(field["contains"]); contains != "" {
-		out["contains"] = map[string]any{"type": jsonSchemaTypeName(contains)}
+		containsSchema := map[string]any{}
+		applyJSONSchemaType(containsSchema, contains)
+		out["contains"] = containsSchema
 	}
 	if children := schemaFieldsFromAny(field["fields"]); len(children) > 0 {
 		props := map[string]any{}
@@ -204,6 +256,129 @@ func jsonSchemaTypeName(typ string) string {
 	default:
 		return "string"
 	}
+}
+
+// applyJSONSchemaType translates a BCL type expression (list<T>, map<K,V>,
+// T?, A | B, enum[...], named schema) into JSON Schema keywords on out.
+func applyJSONSchemaType(out map[string]any, typ string) {
+	te := parseTypeExpr(typ)
+	applyTypeExprJSONSchema(out, te)
+}
+
+func applyTypeExprJSONSchema(out map[string]any, te typeExpr) {
+	if len(te.union) > 0 {
+		parts := make([]any, len(te.union))
+		for i, u := range te.union {
+			part := map[string]any{}
+			applyTypeExprJSONSchema(part, u)
+			parts[i] = part
+		}
+		out["anyOf"] = parts
+		return
+	}
+	switch te.base {
+	case "list", "array", "set":
+		out["type"] = "array"
+		if te.base == "set" {
+			out["uniqueItems"] = true
+		}
+		if len(te.args) > 0 {
+			items := map[string]any{}
+			applyTypeExprJSONSchema(items, te.args[0])
+			out["items"] = items
+		}
+	case "map":
+		out["type"] = "object"
+		if len(te.args) > 1 {
+			additional := map[string]any{}
+			applyTypeExprJSONSchema(additional, te.args[1])
+			out["additionalProperties"] = additional
+		}
+	case "tuple":
+		out["type"] = "array"
+		prefix := make([]any, len(te.args))
+		for i, arg := range te.args {
+			part := map[string]any{}
+			applyTypeExprJSONSchema(part, arg)
+			prefix[i] = part
+		}
+		out["prefixItems"] = prefix
+		out["items"] = false
+	case "enum":
+		values := make([]any, len(te.args))
+		for i, arg := range te.args {
+			values[i] = arg.base
+		}
+		out["enum"] = values
+	case "any", "":
+		// No constraint.
+	case "object", "block":
+		out["type"] = "object"
+	default:
+		if isBuiltinSchemaType(te.base) {
+			out["type"] = jsonSchemaTypeName(te.base)
+			if format := jsonSchemaFormatFor(te.base); format != "" {
+				if _, exists := out["format"]; !exists {
+					out["format"] = format
+				}
+			}
+		} else {
+			out["$ref"] = "#/components/schemas/" + te.base
+		}
+	}
+	if te.optional {
+		switch t := out["type"].(type) {
+		case string:
+			out["type"] = []string{t, "null"}
+		case nil:
+			if ref, ok := out["$ref"]; ok {
+				delete(out, "$ref")
+				out["anyOf"] = []any{map[string]any{"$ref": ref}, map[string]any{"type": "null"}}
+			}
+		}
+	}
+}
+
+func isBuiltinSchemaType(name string) bool {
+	switch resolveBuiltinAlias(name) {
+	case "string", "int", "float", "number", "bool", "list", "array", "map",
+		"object", "block", "any", "date", "datetime", "time", "duration",
+		"bytes", "uuid", "email", "url", "uri", "ip", "cidr", "decimal",
+		"money", "slug":
+		return true
+	}
+	return false
+}
+
+func jsonSchemaFormatFor(name string) string {
+	switch resolveBuiltinAlias(name) {
+	case "date":
+		return "date"
+	case "datetime":
+		return "date-time"
+	case "time":
+		return "time"
+	case "uuid":
+		return "uuid"
+	case "email":
+		return "email"
+	case "url", "uri":
+		return "uri"
+	case "ip":
+		return "ipv4"
+	case "duration":
+		return "duration"
+	}
+	return ""
+}
+
+func jsonSchemaRefOrType(name string) map[string]any {
+	out := map[string]any{}
+	applyJSONSchemaType(out, name)
+	if len(out) == 0 {
+		out["$ref"] = "#/components/schemas/" + name
+	}
+	return out
 }
 
 func copySchemaKey(dst, src map[string]any, from, to string) {
@@ -334,24 +509,11 @@ func MarshalYAML(v any) []byte {
 	return b.Bytes()
 }
 
+// GenerateGoTypes renders schema declarations as Go structs with nested
+// object types, enum types/constants, optional pointers and a defaults
+// constructor per schema.
 func GenerateGoTypes(doc *Document, packageName string) ([]byte, error) {
-	if packageName == "" {
-		packageName = "config"
-	}
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "package %s\n\n", packageName)
-	for _, n := range doc.Items {
-		s, ok := n.(*SchemaDecl)
-		if !ok {
-			continue
-		}
-		fmt.Fprintf(&b, "type %s struct {\n", exportName(s.Name))
-		for _, f := range s.Fields {
-			fmt.Fprintf(&b, "\t%s %s `json:%q bcl:%q`\n", exportName(f.Name), goType(f.Type), f.Name, f.Name)
-		}
-		b.WriteString("}\n\n")
-	}
-	return b.Bytes(), nil
+	return generateGoTypes(doc, packageName)
 }
 
 func GenerateDocs(doc *Document) []byte {
@@ -382,26 +544,93 @@ func GenerateDocs(doc *Document) []byte {
 	return b.Bytes()
 }
 
+// SupportedEditions lists BCL editions MigrateDocument can stamp.
+var SupportedEditions = []int{1, 2}
+
+// MigrateDocument stamps the bcl version/edition declaration for a target
+// version ("1", "1.0", "2", "2.0" or "edition2"). Unsupported targets are
+// reported as an error diagnostic and the document is left unchanged.
 func MigrateDocument(doc *Document, targetVersion string) (*Document, []Diagnostic) {
-	var diags []Diagnostic
 	if targetVersion == "" {
 		targetVersion = "1.0"
 	}
+	edition, version, ok := parseMigrationTarget(targetVersion)
+	if !ok {
+		return doc, []Diagnostic{{
+			Severity: "error",
+			Message:  fmt.Sprintf("unsupported BCL version %q: supported editions are 1 and 2", targetVersion),
+			Span:     doc.Span,
+		}}
+	}
+	return migrateDocumentEdition(doc, edition, version)
+}
+
+// MigrateDocumentToEdition stamps the given edition (1 or 2).
+func MigrateDocumentToEdition(doc *Document, edition int) (*Document, []Diagnostic) {
+	if edition != 1 && edition != 2 {
+		return doc, []Diagnostic{{
+			Severity: "error",
+			Message:  fmt.Sprintf("unsupported BCL edition %d: supported editions are 1 and 2", edition),
+			Span:     doc.Span,
+		}}
+	}
+	return migrateDocumentEdition(doc, edition, fmt.Sprintf("%d.0", edition))
+}
+
+func parseMigrationTarget(target string) (edition int, version string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "1", "1.0", "edition1", "edition 1":
+		return 1, "1.0", true
+	case "2", "2.0", "edition2", "edition 2":
+		return 2, "2.0", true
+	}
+	return 0, "", false
+}
+
+func migrateDocumentEdition(doc *Document, edition int, version string) (*Document, []Diagnostic) {
+	var diags []Diagnostic
 	var found bool
 	for _, n := range doc.Items {
 		if b, ok := n.(*Block); ok && b.Type == "bcl" {
 			found = true
-			setBlockField(b, "version", &Literal{Type: "string", Data: targetVersion, Span: b.Span})
+			if current := blockStringField(b, "edition"); current != "" {
+				if n, err := strconv.Atoi(current); err == nil && n > edition {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						Message:  fmt.Sprintf("document declares edition %d; migrating down to edition %d may change semantics", n, edition),
+						Span:     b.Span,
+					})
+				}
+			}
+			setBlockField(b, "version", &Literal{Type: "string", Data: version, Span: b.Span})
+			setBlockField(b, "edition", &Literal{Type: "int", Data: int64(edition), Span: b.Span})
+			if edition >= 2 {
+				setBlockField(b, "strict", &Literal{Type: "bool", Data: true, Span: b.Span})
+			}
 		}
 	}
 	if !found {
 		doc.Items = append([]Node{&Block{Type: "bcl", Body: []Node{
-			&Assignment{Name: "version", Value: &Literal{Type: "string", Data: targetVersion}},
+			&Assignment{Name: "version", Value: &Literal{Type: "string", Data: version}},
+			&Assignment{Name: "edition", Value: &Literal{Type: "int", Data: int64(edition)}},
 			&Assignment{Name: "strict", Value: &Literal{Type: "bool", Data: true}},
 		}, Span: doc.Span}}, doc.Items...)
-		diags = append(diags, Diagnostic{Severity: "info", Message: "added bcl version declaration", Span: doc.Span})
+		diags = append(diags, Diagnostic{Severity: "info", Message: fmt.Sprintf("added bcl version declaration (edition %d)", edition), Span: doc.Span})
+	} else {
+		diags = append(diags, Diagnostic{Severity: "info", Message: fmt.Sprintf("migrated bcl declaration to edition %d (version %s)", edition, version), Span: doc.Span})
 	}
 	return doc, diags
+}
+
+func blockStringField(b *Block, name string) string {
+	for _, n := range b.Body {
+		if a, ok := n.(*Assignment); ok && a.Name == name {
+			if lit, ok := a.Value.(*Literal); ok {
+				return fmt.Sprint(lit.Data)
+			}
+		}
+	}
+	return ""
 }
 
 type FetchOptions struct {
@@ -428,82 +657,44 @@ func FetchRemoteModules(lock *Lockfile, opts FetchOptions) error {
 	return FetchRemoteModulesContext(context.Background(), lock, opts)
 }
 
-// FetchRemoteModulesContext fetches every remote module named by the lockfile,
-// and can be cancelled.
+// FetchRemoteModulesContext fetches every remote module named by the lockfile
+// through the same code path as FetchModules (pinned git checkouts and
+// registry archive installation into the cache), updating lock entries with
+// the fetched commit/checksum/extracted path. It can be cancelled.
 func FetchRemoteModulesContext(ctx context.Context, lock *Lockfile, opts FetchOptions) error {
 	if lock == nil {
 		return nil
 	}
-	if opts.CacheDir == "" {
-		opts.CacheDir = filepath.Join(os.TempDir(), "bcl-mod-cache")
+	cacheDir := opts.CacheDir
+	if cacheDir == "" {
+		cacheDir = moduleCacheDir("")
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultFetchTimeout
 	}
-	for _, entry := range lock.Modules {
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: timeout}
+	for i := range lock.Modules {
+		entry := &lock.Modules[i]
 		switch entry.Kind {
 		case "git":
-			if opts.Offline {
-				return fmt.Errorf("offline mode: cannot fetch git module %s", entry.Source)
-			}
-			target := filepath.Join(opts.CacheDir, safePath(entry.Source))
-			if _, err := os.Stat(target); err == nil {
-				continue
-			}
-			source := strings.TrimPrefix(entry.Resolved, "git::")
-			if source == "" {
-				source = strings.TrimPrefix(entry.Source, "git::")
-			}
-			if err := validateGitSource(source, opts.AllowedHosts); err != nil {
+			if err := fetchGitModuleContext(ctx, entry, cacheDir, timeout, opts.AllowedHosts, opts.Offline); err != nil {
 				return err
-			}
-			if entry.Revision != "" && !validGitRevision(entry.Revision) {
-				return fmt.Errorf("git module %s has an unusable revision %q", entry.Source, entry.Revision)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return err
-			}
-			if err := runGit(ctx, timeout, "", "clone", "--", source, target); err != nil {
-				return err
-			}
-			if entry.Revision != "" {
-				if err := runGit(ctx, timeout, target, "checkout", "--", entry.Revision); err != nil {
-					return err
-				}
 			}
 		case "registry":
 			if opts.Offline {
 				return fmt.Errorf("offline mode: cannot fetch registry module %s", entry.Source)
 			}
-			if err := checkFetchHost(entry.Source, opts.AllowedHosts); err != nil {
+			if err := checkFetchHost(firstNonEmpty(entry.ArchiveURL, entry.Resolved), opts.AllowedHosts); err != nil {
 				return err
 			}
-			if err := fetchRegistryEntry(ctx, entry.Source, timeout); err != nil {
+			if err := fetchRegistryArchiveContext(ctx, entry, cacheDir, client); err != nil {
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-func fetchRegistryEntry(ctx context.Context, source string, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	// Drain a bounded prefix so the connection can be reused, without letting an
-	// endless body run the process out of memory.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRegistryResponse))
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("registry fetch %s failed: %s", source, resp.Status)
 	}
 	return nil
 }
@@ -726,6 +917,10 @@ func writeYAMLScalar(b *bytes.Buffer, v any) {
 		} else {
 			b.WriteString("false")
 		}
+	case float64:
+		b.Write(appendExactFloat(nil, x, 64))
+	case float32:
+		b.Write(appendExactFloat(nil, float64(x), 32))
 	default:
 		fmt.Fprintf(b, "%v", x)
 	}

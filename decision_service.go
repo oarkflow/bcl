@@ -1,6 +1,7 @@
 package bcl
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +47,20 @@ func (s *DecisionService) Evaluate(decision string, input map[string]any) (*Deci
 	if program == nil {
 		return nil, errors.New("decision service is not ready")
 	}
-	return EvaluateDecision(program, decision, input, s.opts)
+	return EvaluateDecisionContext(context.Background(), program, decision, input, s.opts)
+}
+
+// EvaluateContext executes one decision, honoring ctx cancellation between
+// rules and ranking candidates.
+func (s *DecisionService) EvaluateContext(ctx context.Context, decision string, input map[string]any) (*DecisionResult, error) {
+	if s == nil {
+		return nil, errors.New("nil decision service")
+	}
+	program := s.current.Load()
+	if program == nil {
+		return nil, errors.New("decision service is not ready")
+	}
+	return EvaluateDecisionContext(ctx, program, decision, input, s.opts)
 }
 
 // Replace atomically activates a previously compiled decision program.
@@ -164,18 +178,18 @@ func (s *DecisionService) decisionRequest(maxBytes int64, forceExplain bool) htt
 			writeServiceError(w, http.StatusNotFound, "unknown_decision", fmt.Sprintf("unknown decision %q", decisionID))
 			return
 		}
-		result, err := evaluateDecisionInternal(program, decisionID, request.Input, s.opts, DecisionEvaluateOptions{
+		result, err := evaluateDecisionContextInternal(r.Context(), program, decisionID, request.Input, s.opts, DecisionEvaluateOptions{
 			Explain:       forceExplain || request.IncludeExplain,
 			ValidateInput: true,
 			Strict:        request.Strict,
 			Verbose:       s.opts != nil && s.opts.Verbose,
-		})
+		}, nil)
 		if err != nil {
 			writeServiceError(w, http.StatusUnprocessableEntity, "evaluation_failed", err.Error())
 			return
 		}
 		if request.Counterfactuals {
-			result, err = CounterfactualDecision(program, decisionID, request.Input, s.opts)
+			result, err = CounterfactualDecisionContext(r.Context(), program, decisionID, request.Input, s.opts)
 			if err != nil {
 				writeServiceError(w, http.StatusUnprocessableEntity, "evaluation_failed", err.Error())
 				return
@@ -186,7 +200,7 @@ func (s *DecisionService) decisionRequest(maxBytes int64, forceExplain bool) htt
 			if bundleID == "" {
 				bundleID = decisionBundleFor(program, decisionID)
 			}
-			gates, err := EvaluateDecisionGates(program, bundleID, s.opts)
+			gates, err := EvaluateDecisionGatesContext(r.Context(), program, bundleID, s.opts)
 			if err != nil {
 				writeServiceError(w, http.StatusUnprocessableEntity, "gate_evaluation_failed", err.Error())
 				return
@@ -232,7 +246,7 @@ func (s *DecisionService) decisionBatchRequest(maxBytes int64) http.Handler {
 		case request.Dataset != "":
 			report, err = EvaluateDecisionDatasetContext(r.Context(), program, decisionID, request.Dataset, s.opts)
 		case len(request.Cases) > 0:
-			report, err = EvaluateDecisionBatch(program, decisionID, request.Cases, s.opts)
+			report, err = EvaluateDecisionBatchContext(r.Context(), program, decisionID, request.Cases, s.opts)
 		default:
 			writeServiceError(w, http.StatusBadRequest, "invalid_request", "provide at least one case or a dataset id")
 			return

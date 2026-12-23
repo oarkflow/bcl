@@ -7,32 +7,255 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/oarkflow/convert"
 )
 
+// Marshaler is implemented by types that encode themselves as a BCL value
+// fragment (for example `"text"`, `42`, or `{ host "db" }`). It takes
+// precedence over encoding.TextMarshaler.
+type Marshaler interface {
+	MarshalBCL() ([]byte, error)
+}
+
+// Unmarshaler is implemented by types that decode themselves from a BCL value
+// fragment produced by Marshaler or by the normal encoder.
+type Unmarshaler interface {
+	UnmarshalBCL([]byte) error
+}
+
 func Marshal(v any) ([]byte, error) {
-	if out, ok := marshalSimpleStruct(v); ok {
+	return AppendMarshal(nil, v)
+}
+
+// AppendMarshal appends the BCL encoding of v to dst, reusing its capacity,
+// and returns the extended slice.
+func AppendMarshal(dst []byte, v any) ([]byte, error) {
+	if m, ok := v.(Marshaler); ok {
+		frag, err := m.MarshalBCL()
+		if err != nil {
+			return dst, err
+		}
+		dst = append(dst, frag...)
+		if len(frag) == 0 || frag[len(frag)-1] != '\n' {
+			dst = append(dst, '\n')
+		}
+		return dst, nil
+	}
+	if out, ok := appendSimpleStruct(dst, v); ok {
 		return out, nil
 	}
-	var b bytes.Buffer
-	if err := writeGoValue(&b, reflect.ValueOf(v), 0, ""); err != nil {
-		return nil, err
+	b := bytes.NewBuffer(dst)
+	if err := writeGoValue(b, reflect.ValueOf(v), 0, ""); err != nil {
+		return dst, err
 	}
 	return b.Bytes(), nil
 }
 
+// appendExactFloat formats f with the shortest representation that round-trips
+// exactly at the given bit size, always keeping a decimal point or exponent so
+// the parser reads it back as a float.
+func appendExactFloat(dst []byte, f float64, bits int) []byte {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		// BCL has no NaN/Inf literal; emit null rather than invalid syntax.
+		// MarshalChecked reports this as an error instead.
+		return append(dst, "null"...)
+	}
+	dst = strconv.AppendFloat(dst, f, 'g', -1, bits)
+	// AppendFloat may produce e.g. "1e+20" (fine) or "2" (needs ".0").
+	tail := dst
+	for i := len(dst) - 1; i >= 0; i-- {
+		if dst[i] == ' ' || dst[i] == '[' || dst[i] == ',' || dst[i] == '(' {
+			tail = dst[i+1:]
+			break
+		}
+	}
+	if !bytes.ContainsAny(tail, ".eE") {
+		dst = append(dst, '.', '0')
+	}
+	return dst
+}
+
+// MarshalChecked is Marshal but reports values BCL cannot represent exactly
+// (NaN, +/-Inf) instead of encoding them as null.
+func MarshalChecked(v any) ([]byte, error) {
+	if err := checkRepresentable(reflect.ValueOf(v), 0); err != nil {
+		return nil, err
+	}
+	return Marshal(v)
+}
+
+func checkRepresentable(rv reflect.Value, depth int) error {
+	if depth > 512 {
+		return fmt.Errorf("bcl: value nested too deeply to marshal")
+	}
+	rv = indirectValue(rv)
+	if !rv.IsValid() {
+		return nil
+	}
+	switch rv.Kind() {
+	case reflect.Float32, reflect.Float64:
+		if f := rv.Float(); math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("bcl: cannot marshal %v: BCL has no NaN/Inf literal", f)
+		}
+	case reflect.Struct:
+		for i := 0; i < rv.NumField(); i++ {
+			if rv.Type().Field(i).PkgPath == "" {
+				if err := checkRepresentable(rv.Field(i), depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	case reflect.Map:
+		for _, k := range rv.MapKeys() {
+			if err := checkRepresentable(rv.MapIndex(k), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < rv.Len(); i++ {
+			if err := checkRepresentable(rv.Index(i), depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func Unmarshal(data []byte, v any) error {
+	if u, ok := v.(Unmarshaler); ok {
+		return u.UnmarshalBCL(data)
+	}
 	if unmarshalSimpleStruct(data, v) {
 		return nil
 	}
 	return UnmarshalWithOptions(data, v, &Options{AllowEnv: true})
+}
+
+// DecodeOptions controls UnmarshalWithDecodeOptions and Decoder behaviour.
+type DecodeOptions struct {
+	// Strict rejects unknown fields/blocks, duplicate assignments in one
+	// scope, type mismatches and numeric overflow instead of ignoring them.
+	Strict bool
+	// MaxBytes bounds input size; zero means no limit. Input larger than the
+	// limit is an error, never silently truncated.
+	MaxBytes int64
+	// Options are the compiler options; nil uses AllowEnv defaults like
+	// Unmarshal.
+	Options *Options
+}
+
+// ErrInputTooLarge is returned when decode input exceeds DecodeOptions.MaxBytes.
+var ErrInputTooLarge = errors.New("bcl: decode input exceeds size limit")
+
+// UnmarshalStrict decodes like Unmarshal but rejects unknown fields,
+// duplicate assignments, type mismatches and numeric overflow.
+func UnmarshalStrict(data []byte, v any) error {
+	return UnmarshalWithDecodeOptions(data, v, DecodeOptions{Strict: true})
+}
+
+func UnmarshalWithDecodeOptions(data []byte, v any, dopts DecodeOptions) error {
+	if dopts.MaxBytes > 0 && int64(len(data)) > dopts.MaxBytes {
+		return fmt.Errorf("%w: %d bytes > %d byte limit", ErrInputTooLarge, len(data), dopts.MaxBytes)
+	}
+	if u, ok := v.(Unmarshaler); ok {
+		return u.UnmarshalBCL(data)
+	}
+	opts := dopts.Options
+	if opts == nil {
+		opts = &Options{AllowEnv: true}
+	}
+	if !dopts.Strict {
+		if unmarshalSimpleStruct(data, v) {
+			return nil
+		}
+		return UnmarshalWithOptions(data, v, opts)
+	}
+	doc, err := Parse(data)
+	if err != nil {
+		return err
+	}
+	if err := checkDuplicateAssignments(doc.Items, ""); err != nil {
+		return err
+	}
+	n, err := Compile(doc, opts)
+	if err != nil {
+		return err
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return fmt.Errorf("bcl: Unmarshal target must be a non-nil pointer")
+	}
+	src := normalizedDecodeSource(n)
+	return strictAssign(rv.Elem(), src, "")
+}
+
+func normalizedDecodeSource(n *Normalized) map[string]any {
+	src := n.Body
+	if len(n.Blocks) > 0 {
+		src = make(map[string]any, len(n.Body)+1)
+		for k, v := range n.Body {
+			src[k] = v
+		}
+		src["$blocks"] = n.Blocks
+	}
+	return src
+}
+
+func checkDuplicateAssignments(nodes []Node, path string) error {
+	seen := map[string]bool{}
+	for _, node := range nodes {
+		switch x := node.(type) {
+		case *Assignment:
+			if seen[x.Name] {
+				return fmt.Errorf("bcl: strict decode: duplicate assignment %q%s", x.Name, pathSuffix(path))
+			}
+			seen[x.Name] = true
+			if obj, ok := x.Value.(*Object); ok {
+				if err := checkDuplicateAssignments(obj.Fields, joinDecodePath(path, x.Name)); err != nil {
+					return err
+				}
+			}
+			if list, ok := x.Value.(*List); ok {
+				for _, item := range list.Items {
+					if obj, ok := item.(*Object); ok {
+						if err := checkDuplicateAssignments(obj.Fields, joinDecodePath(path, x.Name)); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		case *Block:
+			if err := checkDuplicateAssignments(x.Body, joinDecodePath(path, x.Type)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func pathSuffix(path string) string {
+	if path == "" {
+		return ""
+	}
+	return " in " + path
+}
+
+func joinDecodePath(path, name string) string {
+	if path == "" {
+		return name
+	}
+	return path + "." + name
 }
 
 // ErrSimpleUnmarshalUnsupported means the input or destination needs the full
@@ -50,6 +273,9 @@ func UnmarshalSimple(data []byte, v any) error {
 }
 
 func UnmarshalWithOptions(data []byte, v any, opts *Options) error {
+	if u, ok := v.(Unmarshaler); ok {
+		return u.UnmarshalBCL(data)
+	}
 	if opts == nil {
 		opts = &Options{}
 	}
@@ -61,15 +287,7 @@ func UnmarshalWithOptions(data []byte, v any, opts *Options) error {
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("bcl: Unmarshal target must be a non-nil pointer")
 	}
-	src := n.Body
-	if len(n.Blocks) > 0 {
-		src = make(map[string]any, len(n.Body)+1)
-		for k, v := range n.Body {
-			src[k] = v
-		}
-		src["$blocks"] = n.Blocks
-	}
-	return assignGoValue(rv.Elem(), src)
+	return assignGoValue(rv.Elem(), normalizedDecodeSource(n))
 }
 
 type Encoder struct {
@@ -90,19 +308,45 @@ func (e *Encoder) Encode(v any) error {
 }
 
 type Decoder struct {
-	r io.Reader
+	r       io.Reader
+	strict  bool
+	maxSize int64
+	opts    *Options
 }
 
 func NewDecoder(r io.Reader) *Decoder {
 	return &Decoder{r: r}
 }
 
+// NewDecoderWithOptions returns a Decoder with strict mode and/or a size
+// limit. The limit is enforced while reading, so an endless stream cannot
+// exhaust memory before Decode returns an error.
+func NewDecoderWithOptions(r io.Reader, dopts DecodeOptions) *Decoder {
+	return &Decoder{r: r, strict: dopts.Strict, maxSize: dopts.MaxBytes, opts: dopts.Options}
+}
+
+// DisallowUnknownFields makes Decode reject unknown fields, duplicate
+// assignments, type mismatches and numeric overflow (like UnmarshalStrict).
+func (d *Decoder) DisallowUnknownFields() { d.strict = true }
+
+// SetMaxBytes bounds how many bytes Decode will read; zero means no limit.
+func (d *Decoder) SetMaxBytes(n int64) { d.maxSize = n }
+
 func (d *Decoder) Decode(v any) error {
-	b, err := io.ReadAll(d.r)
+	var b []byte
+	var err error
+	if d.maxSize > 0 {
+		b, err = io.ReadAll(io.LimitReader(d.r, d.maxSize+1))
+		if err == nil && int64(len(b)) > d.maxSize {
+			return fmt.Errorf("%w: more than %d bytes", ErrInputTooLarge, d.maxSize)
+		}
+	} else {
+		b, err = io.ReadAll(d.r)
+	}
 	if err != nil {
 		return err
 	}
-	return Unmarshal(b, v)
+	return UnmarshalWithDecodeOptions(b, v, DecodeOptions{Strict: d.strict, Options: d.opts})
 }
 
 func Encode(w io.Writer, v any) error { return NewEncoder(w).Encode(v) }
@@ -147,6 +391,32 @@ func writeGoValue(b *bytes.Buffer, rv reflect.Value, indent int, name string) er
 			fmt.Fprintf(b, "%s%s null\n", pad(indent), name)
 		}
 		return nil
+	}
+	if frag, ok, err := marshalerFragment(rv); ok {
+		if err != nil {
+			return err
+		}
+		if name != "" {
+			fmt.Fprintf(b, "%s%s ", pad(indent), name)
+		}
+		b.Write(frag)
+		if name != "" {
+			b.WriteByte('\n')
+		}
+		return nil
+	}
+	{
+		var bigBuf bytes.Buffer
+		if writeBigNumber(&bigBuf, rv) {
+			if name != "" {
+				fmt.Fprintf(b, "%s%s ", pad(indent), name)
+			}
+			b.Write(bigBuf.Bytes())
+			if name != "" {
+				b.WriteByte('\n')
+			}
+			return nil
+		}
 	}
 	if text, ok := textMarshaler(rv); ok {
 		if name != "" {
@@ -194,6 +464,7 @@ func writeGoValue(b *bytes.Buffer, rv reflect.Value, indent int, name string) er
 		}
 		writeInlineValue(b, rv, indent)
 		b.WriteByte('\n')
+		_ = rv
 	default:
 		fmt.Fprintf(b, "%s%s ", pad(indent), name)
 		writeScalar(b, rv)
@@ -319,6 +590,14 @@ func writeInlineValue(b *bytes.Buffer, rv reflect.Value, indent int) {
 	rv = indirectValue(rv)
 	if !rv.IsValid() {
 		b.WriteString("null")
+		return
+	}
+	if frag, ok, err := marshalerFragment(rv); ok && err == nil {
+		b.Write(frag)
+		return
+	}
+	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+		writeByteSlice(b, rv.Bytes())
 		return
 	}
 	if text, ok := textMarshaler(rv); ok {
@@ -479,6 +758,21 @@ func writeScalar(b *bytes.Buffer, rv reflect.Value) {
 		b.WriteString("null")
 		return
 	}
+	if frag, ok, err := marshalerFragment(rv); ok && err == nil {
+		b.Write(frag)
+		return
+	}
+	if writeBigNumber(b, rv) {
+		return
+	}
+	if rv.Type() == durationType {
+		b.WriteString(quoteBCLString(time.Duration(rv.Int()).String()))
+		return
+	}
+	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+		writeByteSlice(b, rv.Bytes())
+		return
+	}
 	if text, ok := textMarshaler(rv); ok {
 		writeTextMarshaler(b, text)
 		return
@@ -495,8 +789,7 @@ func writeScalar(b *bytes.Buffer, rv reflect.Value) {
 		var buf [20]byte
 		b.Write(strconv.AppendUint(buf[:0], rv.Uint(), 10))
 	case reflect.Float32, reflect.Float64:
-		var buf [32]byte
-		b.Write(strconv.AppendFloat(buf[:0], rv.Float(), 'g', 6, 64))
+		b.Write(appendExactFloat(nil, rv.Float(), rv.Type().Bits()))
 	default:
 		j, _ := json.Marshal(rv.Interface())
 		b.Write(j)
@@ -614,6 +907,30 @@ func assignGoValue(dst reflect.Value, src any) error {
 	if src == nil {
 		dst.SetZero()
 		return nil
+	}
+	if dst.CanAddr() {
+		if u, ok := dst.Addr().Interface().(Unmarshaler); ok {
+			frag, err := marshalAnyFragment(src)
+			if err != nil {
+				return err
+			}
+			return u.UnmarshalBCL(frag)
+		}
+	}
+	if assignBigNumber(dst, src) {
+		return nil
+	}
+	if dst.Type() == durationType {
+		if d, ok := parseDurationValue(src); ok {
+			dst.SetInt(int64(d))
+			return nil
+		}
+	}
+	if dst.Kind() == reflect.Slice && dst.Type().Elem().Kind() == reflect.Uint8 {
+		if str, ok := unwrapTypedScalar(src).(string); ok {
+			dst.Set(reflect.ValueOf([]byte(str)).Convert(dst.Type()))
+			return nil
+		}
 	}
 	if text, ok := textUnmarshaler(dst); ok {
 		return text.UnmarshalText([]byte(fmt.Sprint(unwrapTypedScalar(src))))
@@ -872,4 +1189,454 @@ func isBCLIdent(s string) bool {
 		}
 	}
 	return true
+}
+
+var durationType = reflect.TypeOf(time.Duration(0))
+
+func marshalerFragment(rv reflect.Value) ([]byte, bool, error) {
+	if !rv.IsValid() {
+		return nil, false, nil
+	}
+	if rv.CanInterface() {
+		if m, ok := rv.Interface().(Marshaler); ok {
+			frag, err := m.MarshalBCL()
+			return bytes.TrimSpace(frag), true, err
+		}
+	}
+	if rv.CanAddr() {
+		if m, ok := rv.Addr().Interface().(Marshaler); ok {
+			frag, err := m.MarshalBCL()
+			return bytes.TrimSpace(frag), true, err
+		}
+	}
+	return nil, false, nil
+}
+
+func marshalAnyFragment(src any) ([]byte, error) {
+	switch src.(type) {
+	case map[string]any, []any:
+		var b bytes.Buffer
+		writeInlineValue(&b, reflect.ValueOf(src), 0)
+		return b.Bytes(), nil
+	default:
+		out, err := Marshal(src)
+		return bytes.TrimSpace(out), err
+	}
+}
+
+func writeByteSlice(b *bytes.Buffer, data []byte) {
+	if utf8.Valid(data) {
+		b.WriteString(quoteBCLString(string(data)))
+		return
+	}
+	// Non-UTF-8 bytes round-trip as a list of byte values.
+	b.WriteByte('[')
+	for i, c := range data {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(strconv.Itoa(int(c)))
+	}
+	b.WriteByte(']')
+}
+
+func writeBigNumber(b *bytes.Buffer, rv reflect.Value) bool {
+	switch rv.Type() {
+	case reflect.TypeOf(big.Int{}):
+		v := rv.Interface().(big.Int)
+		if v.IsInt64() {
+			b.WriteString(v.String())
+		} else {
+			// Beyond int64 the parser has no exact integer literal;
+			// a quoted exact decimal round-trips through assignBigNumber.
+			b.WriteString(quoteBCLString(v.String()))
+		}
+		return true
+	case reflect.TypeOf(big.Float{}):
+		// Quoted so decoding into big.Float stays exact instead of
+		// passing through float64.
+		v := rv.Interface().(big.Float)
+		b.WriteString(quoteBCLString(v.Text('g', -1)))
+		return true
+	case reflect.TypeOf(big.Rat{}):
+		v := rv.Interface().(big.Rat)
+		if s, ok := terminatingDecimal(&v); ok {
+			b.WriteString(quoteBCLString(s))
+		} else {
+			b.WriteString(quoteBCLString(v.RatString()))
+		}
+		return true
+	}
+	return false
+}
+
+func terminatingDecimal(r *big.Rat) (string, bool) {
+	den := new(big.Int).Set(r.Denom())
+	two, five := big.NewInt(2), big.NewInt(5)
+	rem := new(big.Int)
+	places := 0
+	for _, prime := range []*big.Int{two, five} {
+		count := 0
+		for {
+			q, m := new(big.Int).QuoRem(den, prime, rem)
+			if m.Sign() != 0 {
+				break
+			}
+			den = q
+			count++
+		}
+		if count > places {
+			places = count
+		}
+	}
+	if den.Cmp(big.NewInt(1)) != 0 {
+		return "", false
+	}
+	return r.FloatString(places), true
+}
+
+func assignBigNumber(dst reflect.Value, src any) bool {
+	if !dst.CanAddr() {
+		return false
+	}
+	text := fmt.Sprint(unwrapTypedScalar(src))
+	switch dst.Type() {
+	case reflect.TypeOf(big.Int{}):
+		_, ok := dst.Addr().Interface().(*big.Int).SetString(text, 10)
+		return ok
+	case reflect.TypeOf(big.Float{}):
+		_, _, err := dst.Addr().Interface().(*big.Float).Parse(text, 10)
+		return err == nil
+	case reflect.TypeOf(big.Rat{}):
+		_, ok := dst.Addr().Interface().(*big.Rat).SetString(text)
+		return ok
+	}
+	return false
+}
+
+func parseDurationValue(src any) (time.Duration, bool) {
+	switch x := unwrapTypedScalar(src).(type) {
+	case string:
+		d, err := time.ParseDuration(x)
+		return d, err == nil
+	case int64:
+		return time.Duration(x), true
+	case int:
+		return time.Duration(x), true
+	case float64:
+		return time.Duration(x), true
+	}
+	return 0, false
+}
+
+// metadataBlockTypes are declaration blocks that strict decoding ignores
+// rather than reporting as unknown fields.
+var metadataBlockTypes = map[string]bool{
+	"bcl": true, "schema": true, "test": true, "test_matrix": true,
+	"policy": true, "rule_set": true, "decision_table": true,
+	"decision_schema": true, "ranking": true, "dataset": true, "gate": true,
+	"decision_bundle": true, "decision_release": true,
+	"reason_code_catalog": true, "rule_template": true, "action": true,
+	"governance": true, "module": true, "profile": true, "namespace": true,
+	"predicate": true, "set": true, "overlay": true, "scorecard": true,
+}
+
+func strictAssign(dst reflect.Value, src any, path string) error {
+	if !dst.CanSet() {
+		return fmt.Errorf("bcl: strict decode: cannot set %s", pathOrRoot(path))
+	}
+	if dst.Kind() == reflect.Pointer {
+		if src == nil {
+			dst.SetZero()
+			return nil
+		}
+		if dst.IsNil() {
+			dst.Set(reflect.New(dst.Type().Elem()))
+		}
+		return strictAssign(dst.Elem(), src, path)
+	}
+	if src == nil {
+		dst.SetZero()
+		return nil
+	}
+	if dst.CanAddr() {
+		if u, ok := dst.Addr().Interface().(Unmarshaler); ok {
+			frag, err := marshalAnyFragment(src)
+			if err != nil {
+				return err
+			}
+			return u.UnmarshalBCL(frag)
+		}
+	}
+	if dst.Type() == reflect.TypeOf(big.Int{}) || dst.Type() == reflect.TypeOf(big.Float{}) || dst.Type() == reflect.TypeOf(big.Rat{}) {
+		if assignBigNumber(dst, src) {
+			return nil
+		}
+		return strictTypeError(path, dst.Type(), src)
+	}
+	if dst.Type() == durationType {
+		if d, ok := parseDurationValue(src); ok {
+			dst.SetInt(int64(d))
+			return nil
+		}
+		return strictTypeError(path, dst.Type(), src)
+	}
+	if dst.Kind() == reflect.Slice && dst.Type().Elem().Kind() == reflect.Uint8 {
+		if str, ok := unwrapTypedScalar(src).(string); ok {
+			dst.Set(reflect.ValueOf([]byte(str)).Convert(dst.Type()))
+			return nil
+		}
+	}
+	if text, ok := textUnmarshaler(dst); ok {
+		str, ok := unwrapTypedScalar(src).(string)
+		if !ok {
+			return strictTypeError(path, dst.Type(), src)
+		}
+		return text.UnmarshalText([]byte(str))
+	}
+	switch dst.Kind() {
+	case reflect.Struct:
+		m, ok := src.(map[string]any)
+		if !ok {
+			return strictTypeError(path, dst.Type(), src)
+		}
+		consumed := map[string]bool{}
+		rt := dst.Type()
+		for i := 0; i < dst.NumField(); i++ {
+			sf := rt.Field(i)
+			if sf.PkgPath != "" {
+				continue
+			}
+			tag := parseTag(sf.Tag.Get("bcl"))
+			if tag.skip {
+				continue
+			}
+			if tag.id {
+				consumed["$id"] = true
+				if value, ok := m["$id"]; ok {
+					if err := strictAssign(dst.Field(i), value, joinDecodePath(path, "$id")); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if tag.inline {
+				if err := strictAssign(dst.Field(i), src, path); err != nil {
+					return err
+				}
+				for k := range m {
+					consumed[k] = true
+				}
+				continue
+			}
+			name := tag.name
+			if name == "" {
+				name = parseJSONName(sf.Tag.Get("json"))
+			}
+			if name == "" {
+				name = lowerFirst(sf.Name)
+			}
+			if tag.block {
+				consumed["$blocks"] = true
+				consumed[name] = true
+				if err := strictAssign(dst.Field(i), blockValues(m, name), joinDecodePath(path, name)); err != nil {
+					return err
+				}
+				continue
+			}
+			consumed[name] = true
+			if value, ok := m[name]; ok {
+				if err := strictAssign(dst.Field(i), value, joinDecodePath(path, name)); err != nil {
+					return err
+				}
+			}
+		}
+		for key := range m {
+			if consumed[key] {
+				continue
+			}
+			if key == "$blocks" {
+				if err := strictUnknownBlocks(m, dst, path); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("bcl: strict decode: unknown field %q", joinDecodePath(path, key))
+		}
+		return nil
+	case reflect.Map:
+		m, ok := src.(map[string]any)
+		if !ok {
+			return strictTypeError(path, dst.Type(), src)
+		}
+		out := reflect.MakeMapWithSize(dst.Type(), len(m))
+		for k, v := range m {
+			key := reflect.New(dst.Type().Key()).Elem()
+			if err := strictAssign(key, k, path); err != nil {
+				return err
+			}
+			val := reflect.New(dst.Type().Elem()).Elem()
+			if err := strictAssign(val, v, joinDecodePath(path, k)); err != nil {
+				return err
+			}
+			out.SetMapIndex(key, val)
+		}
+		dst.Set(out)
+		return nil
+	case reflect.Slice, reflect.Array:
+		xs, ok := src.([]any)
+		if !ok {
+			if single, ok := src.([]map[string]any); ok {
+				xs = make([]any, len(single))
+				for i, item := range single {
+					xs[i] = item
+				}
+			} else {
+				return strictTypeError(path, dst.Type(), src)
+			}
+		}
+		if dst.Kind() == reflect.Array && len(xs) != dst.Len() {
+			return fmt.Errorf("bcl: strict decode: %s: array length %d does not match %d values", pathOrRoot(path), dst.Len(), len(xs))
+		}
+		out := reflect.MakeSlice(reflect.SliceOf(dst.Type().Elem()), len(xs), len(xs))
+		for i, item := range xs {
+			if err := strictAssign(out.Index(i), item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+		if dst.Kind() == reflect.Array {
+			reflect.Copy(dst, out)
+		} else {
+			dst.Set(out.Convert(dst.Type()))
+		}
+		return nil
+	case reflect.String:
+		str, ok := unwrapTypedScalar(src).(string)
+		if !ok {
+			return strictTypeError(path, dst.Type(), src)
+		}
+		dst.SetString(str)
+		return nil
+	case reflect.Bool:
+		v, ok := unwrapTypedScalar(src).(bool)
+		if !ok {
+			return strictTypeError(path, dst.Type(), src)
+		}
+		dst.SetBool(v)
+		return nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strictInt(src, path)
+		if err != nil {
+			return err
+		}
+		if dst.OverflowInt(n) {
+			return fmt.Errorf("bcl: strict decode: %s: %d overflows %s", pathOrRoot(path), n, dst.Type())
+		}
+		dst.SetInt(n)
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strictInt(src, path)
+		if err != nil {
+			return err
+		}
+		if n < 0 || dst.OverflowUint(uint64(n)) {
+			return fmt.Errorf("bcl: strict decode: %s: %d overflows %s", pathOrRoot(path), n, dst.Type())
+		}
+		dst.SetUint(uint64(n))
+		return nil
+	case reflect.Float32, reflect.Float64:
+		f, err := strictFloat(src, path)
+		if err != nil {
+			return err
+		}
+		if dst.OverflowFloat(f) {
+			return fmt.Errorf("bcl: strict decode: %s: %v overflows %s", pathOrRoot(path), f, dst.Type())
+		}
+		dst.SetFloat(f)
+		return nil
+	case reflect.Interface:
+		dst.Set(reflect.ValueOf(src))
+		return nil
+	}
+	return strictTypeError(path, dst.Type(), src)
+}
+
+func strictUnknownBlocks(m map[string]any, dst reflect.Value, path string) error {
+	known := map[string]bool{}
+	rt := dst.Type()
+	for i := 0; i < dst.NumField(); i++ {
+		sf := rt.Field(i)
+		if sf.PkgPath != "" {
+			continue
+		}
+		tag := parseTag(sf.Tag.Get("bcl"))
+		if tag.block {
+			name := tag.name
+			if name == "" {
+				name = lowerFirst(sf.Name)
+			}
+			known[name] = true
+		}
+	}
+	for _, item := range listFromAny(m["$blocks"]) {
+		block := mapFromAny(item)
+		typ := stringValue(block["type"])
+		if metadataBlockTypes[typ] {
+			continue
+		}
+		matched := false
+		for name := range known {
+			if sameCollectionName(name, typ) {
+				matched = true
+			}
+		}
+		if !matched {
+			return fmt.Errorf("bcl: strict decode: unknown block %q", joinDecodePath(path, typ))
+		}
+	}
+	return nil
+}
+
+func strictInt(src any, path string) (int64, error) {
+	switch x := unwrapTypedScalar(src).(type) {
+	case int64:
+		return x, nil
+	case int:
+		return int64(x), nil
+	case float64:
+		if x != math.Trunc(x) || x > math.MaxInt64 || x < math.MinInt64 {
+			return 0, fmt.Errorf("bcl: strict decode: %s: %v is not an integer in int64 range", pathOrRoot(path), x)
+		}
+		return int64(x), nil
+	case json.Number:
+		return x.Int64()
+	}
+	return 0, strictTypeError(path, reflect.TypeOf(int64(0)), src)
+}
+
+func strictFloat(src any, path string) (float64, error) {
+	switch x := unwrapTypedScalar(src).(type) {
+	case float64:
+		return x, nil
+	case float32:
+		return float64(x), nil
+	case int64:
+		return float64(x), nil
+	case int:
+		return float64(x), nil
+	case json.Number:
+		return x.Float64()
+	}
+	return 0, strictTypeError(path, reflect.TypeOf(float64(0)), src)
+}
+
+func strictTypeError(path string, typ reflect.Type, src any) error {
+	return fmt.Errorf("bcl: strict decode: %s: cannot decode %T into %s", pathOrRoot(path), src, typ)
+}
+
+func pathOrRoot(path string) string {
+	if path == "" {
+		return "<root>"
+	}
+	return path
 }

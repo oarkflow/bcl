@@ -1,0 +1,22 @@
+bcl { edition 2 strict true }
+
+type GeoPoint = tuple<float, float>
+type Port = int
+
+schema server {
+  required host string
+  required port Port min 1 max 65535
+  optional geo GeoPoint
+  optional tags list<string>
+  optional limits map<string, int>
+  optional mode string | int
+}
+
+server {
+  host "example.com"
+  port 8443
+  geo [27.7172, 85.324]
+  tags ["api", "prod"]
+  limits { requests 1000 burst 100 }
+  mode "strict"
+}

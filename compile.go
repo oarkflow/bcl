@@ -37,7 +37,12 @@ type Options struct {
 	// SkipCompletions leaves Analysis.Completions empty. AnalyzeFile builds the
 	// completion list eagerly by default; editors that only need it when the user
 	// asks can skip it and call AnalysisCompletions on demand.
-	SkipCompletions         bool
+	SkipCompletions bool
+	// SkipValidation skips the validation pass Compile otherwise runs and
+	// surfaces on Normalized.Diagnostics. Use on hot paths where the same
+	// document was already validated; strict mode then only enforces
+	// compile-time errors.
+	SkipValidation          bool
 	Verbose                 bool
 	LockfilePath            string
 	BaseDir                 string
@@ -64,15 +69,26 @@ type Options struct {
 	// cannot read arbitrary files through an absolute or "../" path. Use "*" to
 	// allow any path.
 	AllowedDatasetRoots []string
+	// AllowedImportRoots lists directories import, module and env-file
+	// paths may read from. Empty leaves resolution relative to BaseDir as
+	// before; when set, every resolved source path must be inside one of
+	// the roots (relative roots are resolved against BaseDir). Use "*" to
+	// allow any path explicitly.
+	AllowedImportRoots []string
 	// ExternalTimeout bounds an outbound dataset request. Zero uses
 	// DefaultExternalTimeout rather than waiting forever.
 	ExternalTimeout time.Duration
 }
 
 func Compile(doc *Document, opts *Options) (*Normalized, error) {
-	if opts == nil {
-		opts = &Options{}
+	// Work on a copy: Compile must never mutate the caller's Options, so one
+	// Options value can be shared by concurrent compilations.
+	optsCopy := Options{}
+	if opts != nil {
+		optsCopy = *opts
+		optsCopy.EnvFiles = append([]string(nil), opts.EnvFiles...)
 	}
+	opts = &optsCopy
 	if opts.Env == nil {
 		opts.Env = os.LookupEnv
 	}
@@ -80,7 +96,8 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	if opts.BaseDir == "" && doc.File != "" && doc.File != "<input>" {
 		opts.BaseDir = filepath.Dir(doc.File)
 	}
-	if len(opts.EnvFiles) == 0 {
+	// A .env file is only discovered/read when env access is granted.
+	if opts.AllowEnv && len(opts.EnvFiles) == 0 {
 		baseDir := opts.BaseDir
 		if baseDir == "" {
 			baseDir = "."
@@ -95,15 +112,23 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	}
 	topCap := len(doc.Items)
 	c := &compiler{
-		opts:        opts,
-		out:         &Normalized{Body: make(map[string]any, topCap), Constants: map[string]any{}, Params: map[string]any{}, Predicates: map[string]any{}, Sets: map[string][]any{}, Types: map[string]string{}, Schemas: map[string]any{}, Namespaces: map[string]any{}},
-		consts:      map[string]Value{},
-		sets:        map[string][]Value{},
-		types:       map[string]string{},
-		schemaDecls: map[string]*SchemaDecl{},
-		blockIndex:  map[string]*Block{},
-		spreadStack: map[string]bool{},
-		evalOpts:    EvalOptions{AllowEncoding: opts.AllowEncoding, AllowHash: opts.AllowHash, AllowTime: opts.AllowTime, Functions: opts.EvalFunctions, Now: opts.Now},
+		opts:          opts,
+		callerStrict:  opts.Strict,
+		out:           &Normalized{Body: make(map[string]any, topCap), Constants: map[string]any{}, Params: map[string]any{}, Predicates: map[string]any{}, Sets: map[string][]any{}, Types: map[string]string{}, Schemas: map[string]any{}, Namespaces: map[string]any{}},
+		consts:        map[string]Value{},
+		sets:          map[string][]Value{},
+		types:         map[string]string{},
+		schemaDecls:   map[string]*SchemaDecl{},
+		blockIndex:    map[string]*Block{},
+		spreadStack:   map[string]bool{},
+		evalOpts:      EvalOptions{AllowEncoding: opts.AllowEncoding, AllowHash: opts.AllowHash, AllowTime: opts.AllowTime, Functions: opts.EvalFunctions, Now: opts.Now},
+		constVisiting: map[string]bool{},
+		constResolved: map[string]any{},
+		constCycleHit: map[string]bool{},
+	}
+	c.edition = documentEdition(doc)
+	if c.edition >= 2 {
+		c.evalOpts.StrictFunctions = true
 	}
 	c.loadEnvFiles(doc.Span, nil)
 	items := doc.Items
@@ -120,9 +145,15 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	if opts.ResolveModules {
 		items = c.resolveModules(items, opts.BaseDir, map[string]bool{})
 	}
-	c.indexBlocks(items)
+	c.indexBlocksScoped(items, "")
 	c.loadEnvFiles(doc.Span, envFileDecls(items))
+	// Base scope carries top-level fn declarations through collect/emit so
+	// constants and collect-phase blocks can call them; emit pushes its own
+	// scope for sequential top-level lets.
+	popBase := c.pushScope(items)
+	defer popBase()
 	c.collect(items)
+	c.evaluateConstants()
 	c.emit(items, c.out.Body)
 	if opts.Profile == "" {
 		if p, ok := c.out.Body["active_profile"].(string); ok {
@@ -131,32 +162,113 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	}
 	c.applyProfile()
 	c.applyOverrides()
+	if opts.Redact {
+		redactNormalized(c.out)
+	}
+	// Surface validation diagnostics from Compile. In strict mode (option or
+	// document `bcl { strict true }`) error-severity diagnostics fail the
+	// compilation; otherwise they are reported on the result.
+	validationDoc := doc
+	if opts.ResolveImports || opts.ResolveModules {
+		validationDoc = &Document{File: doc.File, Items: items, Span: doc.Span}
+	}
+	var validationDiags []Diagnostic
+	if !opts.SkipValidation {
+		validationDiags = Validate(validationDoc, opts)
+	}
+	compilerDiags := append(ErrorList(nil), c.errs...)
+	c.errs = ErrorList(dedupeDiagnostics(append(c.errs, validationDiags...)))
 	if len(c.errs) > 0 {
 		c.errs = ErrorList(applyDiagnosticCodes(c.errs))
 		c.out.Diagnostics = append(c.out.Diagnostics, c.errs...)
-		return c.out, c.errs
+		if opts.Strict {
+			for _, d := range c.errs {
+				if d.Severity == "error" {
+					return c.out, c.errs
+				}
+			}
+		}
+		// Compile-time errors (capability, import, literal, cycle, profile,
+		// duplicate let/fn, unknown function in edition 2) fail even when
+		// not strict; pure validation findings do not. Origin is tracked
+		// explicitly because the validator may report the same problem.
+		for _, d := range compilerDiags {
+			// Duplicate labelled blocks remain a validation finding in
+			// non-strict mode (decision builders report their own
+			// duplicate-rule diagnostic); other compiler errors fail.
+			if d.Severity == "error" && !strings.HasPrefix(d.Message, "duplicate block ") {
+				return c.out, c.errs
+			}
+		}
 	}
 	return c.out, nil
 }
 
-type compiler struct {
-	opts        *Options
-	out         *Normalized
-	consts      map[string]Value
-	sets        map[string][]Value
-	types       map[string]string
-	schemaDecls map[string]*SchemaDecl
-	blockIndex  map[string]*Block
-	spreadStack map[string]bool
-	lock        *Lockfile
-	result      *CompileResult
-	errs        ErrorList
-	evalOpts    EvalOptions
-	configWrap  map[string]any
-	vars        map[string]any
+func dedupeDiagnostics(diags []Diagnostic) []Diagnostic {
+	seen := map[string]bool{}
+	out := diags[:0]
+	for _, d := range diags {
+		key := d.Severity + "\x00" + d.Code + "\x00" + d.Message + "\x00" + d.Span.File +
+			"\x00" + strconv.Itoa(d.Span.Start.Line) + ":" + strconv.Itoa(d.Span.Start.Column)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, d)
+	}
+	return out
 }
 
-func (c *compiler) indexBlocks(nodes []Node) {
+func isValidationDiagnostic(d Diagnostic, validationDiags []Diagnostic) bool {
+	for _, v := range validationDiags {
+		if v.Message == d.Message && v.Span == d.Span {
+			return true
+		}
+	}
+	return false
+}
+
+type compiler struct {
+	opts         *Options
+	callerStrict bool
+	out          *Normalized
+	consts       map[string]Value
+	sets         map[string][]Value
+	types        map[string]string
+	schemaDecls  map[string]*SchemaDecl
+	blockIndex   map[string]*Block
+	spreadStack  map[string]bool
+	lock         *Lockfile
+	result       *CompileResult
+	errs         ErrorList
+	evalOpts     EvalOptions
+	configWrap   map[string]any
+	vars         map[string]any
+	// Constant resolution is order-independent and cycle-safe.
+	constVisiting map[string]bool
+	constResolved map[string]any
+	constCycleHit map[string]bool
+	// scopes is the let/fn scope stack, innermost last. Lets bind
+	// sequentially within a scope; fns are hoisted within theirs.
+	scopes  []compileScope
+	fnDepth int
+	edition int
+}
+
+type compileScope struct {
+	lets       map[string]any
+	futureLets map[string]bool
+	fns        map[string]*FnDecl
+}
+
+// maxFnCallDepth bounds user-function recursion (direct or mutual).
+const maxFnCallDepth = 64
+
+// indexBlocksScoped indexes labelled blocks for spread lookup and reports
+// duplicates only within the same parent scope: action "notify" defined
+// under two different decisions is two scoped declarations, not a duplicate.
+func (c *compiler) indexBlocksScoped(nodes []Node, scope string) {
+	seen := map[string]Span{}
 	for _, n := range nodes {
 		switch x := n.(type) {
 		case *Block:
@@ -165,19 +277,38 @@ func (c *compiler) indexBlocks(nodes []Node) {
 				if c.blockIndex[key] == nil {
 					c.blockIndex[key] = x
 				}
+				if prev, dup := seen[key]; dup && shouldCheckBlockDuplicate(x.Type) && !sameDeclarationSpan(prev, x.Span) {
+					c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate block %s", key), Span: x.Span})
+				}
+				seen[key] = x.Span
 			}
-			c.indexBlocks(x.Body)
+			child := scope + "/" + x.Type + "." + x.ID
+			c.indexBlocksScoped(x.Body, child)
 		case *Assignment:
 			if o, ok := x.Value.(*Object); ok {
-				c.indexBlocks(o.Fields)
+				c.indexBlocksScoped(o.Fields, scope+"/"+x.Name)
 			}
 		case *Spread:
-			c.indexBlocks(x.Body)
+			c.indexBlocksScoped(x.Body, scope+"/spread")
 		}
 	}
 }
 
+// sameDeclarationSpan reports whether two blocks are the same declaration
+// reached through multiple import paths.
+func sameDeclarationSpan(a, b Span) bool {
+	return a.File == b.File && a.Start.Line == b.Start.Line && a.Start.Column == b.Start.Column
+}
+
 func (c *compiler) loadEnvFiles(sp Span, declared []string) {
+	if !c.opts.AllowEnv {
+		// Never read .env/env_file without the env capability. A document
+		// that declares env_file is told why it was ignored.
+		if len(declared) > 0 {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCapabilityRequired, Message: "env_file requires AllowEnv capability", Span: sp})
+		}
+		return
+	}
 	files := append([]string(nil), c.opts.EnvFiles...)
 	files = append(files, declared...)
 	if len(files) == 0 {
@@ -190,6 +321,10 @@ func (c *compiler) loadEnvFiles(sp Span, declared []string) {
 		}
 		if !filepath.IsAbs(path) && c.opts.BaseDir != "" {
 			path = filepath.Join(c.opts.BaseDir, path)
+		}
+		if diag := c.checkSourcePath(path, sp, "env file"); diag != nil {
+			c.errs = append(c.errs, *diag)
+			continue
 		}
 		paths = append(paths, path)
 	}
@@ -250,6 +385,40 @@ func literalEnvPath(v Value) (string, bool) {
 	return "", false
 }
 
+// checkSourcePath enforces AllowedImportRoots when the caller set it.
+func (c *compiler) checkSourcePath(path string, sp Span, what string) *Diagnostic {
+	roots := c.opts.AllowedImportRoots
+	if len(roots) == 0 {
+		return nil
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = resolved
+	}
+	for _, root := range roots {
+		if root == "*" {
+			return nil
+		}
+		if !filepath.IsAbs(root) && c.opts.BaseDir != "" {
+			root = filepath.Join(c.opts.BaseDir, root)
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+			absRoot = resolved
+		}
+		if absPath == absRoot || strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	return &Diagnostic{Severity: "error", Code: CodePolicyRefused, Message: fmt.Sprintf("%s %q is outside the allowed import roots", what, path), Span: sp}
+}
+
 func (c *compiler) resolveImports(nodes []Node, baseDir string, seen map[string]bool) []Node {
 	var out []Node
 	for _, n := range nodes {
@@ -272,8 +441,12 @@ func (c *compiler) resolveImports(nodes []Node, baseDir string, seen map[string]
 		}
 		var imported []Node
 		for _, path := range matches {
+			if diag := c.checkSourcePath(path, imp.Span, "import"); diag != nil {
+				c.errs = append(c.errs, *diag)
+				continue
+			}
 			if seen[path] {
-				c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("cyclic import %q", path), Span: imp.Span})
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCyclicReference, Message: fmt.Sprintf("cyclic import %q", path), Span: imp.Span})
 				continue
 			}
 			seen[path] = true
@@ -325,8 +498,12 @@ func (c *compiler) resolveModules(nodes []Node, baseDir string, seen map[string]
 		var imported []Node
 		var moduleParams []*ParamDecl
 		for _, path := range matches {
+			if diag := c.checkSourcePath(path, b.Span, "module"); diag != nil {
+				c.errs = append(c.errs, *diag)
+				continue
+			}
 			if seen[path] {
-				c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("cyclic module %q", path), Span: b.Span})
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCyclicReference, Message: fmt.Sprintf("cyclic module %q", path), Span: b.Span})
 				continue
 			}
 			seen[path] = true
@@ -362,6 +539,9 @@ func (c *compiler) validateModuleInputs(module *Block, params []*ParamDecl, inpu
 	known := map[string]*ParamDecl{}
 	for _, p := range params {
 		known[p.Name] = p
+		if !typeExprKnown(p.Type, nil, nil) {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownType, Message: fmt.Sprintf("unknown type %q in parameter %q", typeBaseName(p.Type), p.Name), Span: p.Span})
+		}
 		if p.Required {
 			if inputs == nil {
 				c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("module %q missing required input %q", module.ID, p.Name), Span: module.Span})
@@ -385,38 +565,11 @@ func (c *compiler) validateModuleInputs(module *Block, params []*ParamDecl, inpu
 }
 
 func valueMatchesParamType(v any, typ string) bool {
-	switch typ {
-	case "", "any":
-		return true
-	case "string":
-		_, ok := v.(string)
-		return ok
-	case "int", "integer":
-		switch v.(type) {
-		case int, int64, float64:
-			return true
-		default:
-			return false
-		}
-	case "float", "number":
-		switch v.(type) {
-		case int, int64, float64:
-			return true
-		default:
-			return false
-		}
-	case "bool", "boolean":
-		_, ok := v.(bool)
-		return ok
-	case "list":
-		_, ok := v.([]any)
-		return ok
-	case "map", "object":
-		_, ok := v.(map[string]any)
-		return ok
-	default:
+	if typ == "" || typ == "any" {
 		return true
 	}
+	ctx := &schemaValidationContext{schemas: map[string]any{}}
+	return ctx.typeRefMatches(typ, v)
 }
 
 func (c *compiler) checkLock(source, baseDir string, sp Span) *Diagnostic {
@@ -449,8 +602,9 @@ func (c *compiler) collect(nodes []Node) {
 	for _, n := range nodes {
 		switch x := n.(type) {
 		case *ConstDecl:
-			c.consts[x.Name] = x.Value
-			c.out.Constants[x.Name] = c.value(x.Value)
+			if _, exists := c.consts[x.Name]; !exists {
+				c.consts[x.Name] = x.Value
+			}
 		case *ImportDecl:
 			if !c.opts.ResolveImports {
 				c.out.Imports = append(c.out.Imports, map[string]string{"path": x.Path, "alias": x.Alias})
@@ -463,12 +617,35 @@ func (c *compiler) collect(nodes []Node) {
 		case *TypeDecl:
 			c.types[x.Name] = x.Type
 			c.out.Types[x.Name] = x.Type
+		case *FnDecl:
+			if c.out.Functions == nil {
+				c.out.Functions = map[string]any{}
+			}
+			params := make([]any, 0, len(x.Params))
+			for _, param := range x.Params {
+				entry := map[string]any{"name": param.Name}
+				if param.Type != "" {
+					entry["type"] = param.Type
+				}
+				params = append(params, entry)
+			}
+			meta := map[string]any{"params": params, "body": x.Body}
+			if x.ReturnType != "" {
+				meta["return_type"] = x.ReturnType
+			}
+			c.out.Functions[x.Name] = meta
+		case *LetDecl:
+			if o, ok := x.Value.(*Object); ok {
+				c.collect(o.Fields)
+			}
 		case *Block:
 			if x.Type == "namespace" && x.ID != "" {
-				ns := &compiler{opts: c.opts, out: &Normalized{Body: map[string]any{}, Constants: map[string]any{}, Params: map[string]any{}, Predicates: map[string]any{}, Sets: map[string][]any{}, Types: map[string]string{}, Schemas: map[string]any{}}, consts: c.consts, sets: c.sets, types: c.types, schemaDecls: c.schemaDecls, blockIndex: c.blockIndex, spreadStack: map[string]bool{}}
+				ns := &compiler{opts: c.opts, out: &Normalized{Body: map[string]any{}, Constants: map[string]any{}, Params: map[string]any{}, Predicates: map[string]any{}, Sets: map[string][]any{}, Types: map[string]string{}, Schemas: map[string]any{}, Namespaces: map[string]any{}}, consts: c.consts, sets: c.sets, types: c.types, schemaDecls: c.schemaDecls, blockIndex: c.blockIndex, spreadStack: map[string]bool{}, lock: c.lock, evalOpts: c.evalOpts, constVisiting: c.constVisiting, constResolved: c.constResolved, constCycleHit: c.constCycleHit, scopes: append([]compileScope(nil), c.scopes...), edition: c.edition}
 				ns.collect(x.Body)
+				ns.evaluateConstants()
 				nsBody := map[string]any{}
 				ns.emit(x.Body, nsBody)
+				c.errs = append(c.errs, ns.errs...)
 				c.out.Namespaces[x.ID] = map[string]any{"body": nsBody, "blocks": ns.out.Blocks, "constants": ns.out.Constants, "params": ns.out.Params, "predicates": ns.out.Predicates, "sets": ns.out.Sets, "types": ns.out.Types, "schemas": ns.out.Schemas}
 				continue
 			}
@@ -524,8 +701,14 @@ func (c *compiler) collect(nodes []Node) {
 }
 
 func (c *compiler) emit(nodes []Node, body map[string]any) {
+	pop := c.pushScope(nodes)
+	defer pop()
 	for _, n := range nodes {
 		switch x := n.(type) {
+		case *LetDecl:
+			c.bindLet(x)
+		case *FnDecl:
+			// Hoisted by pushScope; not emitted into the body.
 		case *Assignment:
 			if x.Name == "env_file" || x.Name == "env_files" {
 				continue
@@ -569,8 +752,13 @@ func (c *compiler) block(b *Block) map[string]any {
 		out["id"] = b.ID
 	}
 	body := make(map[string]any, len(b.Body))
+	pop := c.pushScope(b.Body)
+	defer pop()
 	for _, n := range b.Body {
 		switch x := n.(type) {
+		case *LetDecl:
+			c.bindLet(x)
+		case *FnDecl:
 		case *Assignment:
 			setNormalized(body, x.Name, c.assignmentValue(x))
 		case *Block:
@@ -629,12 +817,12 @@ func (c *compiler) spreadBody(currentType string, s *Spread) map[string]any {
 		target = currentType + "." + target
 	}
 	if c.spreadStack[target] {
-		c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("cyclic spread %q", target), Span: s.Span})
+		c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCyclicReference, Message: fmt.Sprintf("cyclic spread %q", target), Span: s.Span})
 		return nil
 	}
 	base := c.blockIndex[target]
 	if base == nil {
-		c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("unknown spread target %q", s.Target), Span: s.Span})
+		c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("unknown spread target %q", s.Target), Span: s.Span})
 		return nil
 	}
 	c.spreadStack[target] = true
@@ -654,8 +842,13 @@ func (c *compiler) spreadBody(currentType string, s *Spread) map[string]any {
 
 func (c *compiler) nodesToBody(nodes []Node, currentType string) map[string]any {
 	body := make(map[string]any, len(nodes))
+	pop := c.pushScope(nodes)
+	defer pop()
 	for _, n := range nodes {
 		switch x := n.(type) {
+		case *LetDecl:
+			c.bindLet(x)
+		case *FnDecl:
 		case *Assignment:
 			setNormalized(body, x.Name, c.assignmentValue(x))
 		case *Block:
@@ -668,6 +861,57 @@ func (c *compiler) nodesToBody(nodes []Node, currentType string) map[string]any 
 		}
 	}
 	return body
+}
+
+// evaluateConstants resolves every declared constant once, in sorted order,
+// after all declarations are collected — so forward references work and the
+// result does not depend on declaration order.
+func (c *compiler) evaluateConstants() {
+	names := make([]string, 0, len(c.consts))
+	for name := range c.consts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		span := Span{}
+		if decl, ok := c.consts[name].(interface{ GetSpan() Span }); ok {
+			span = decl.GetSpan()
+		}
+		c.out.Constants[name] = c.resolveConst(name, span)
+	}
+}
+
+// resolveConst evaluates a constant with memoization and cycle detection.
+// A cycle is a diagnostic, never unbounded recursion.
+func (c *compiler) resolveConst(name string, span Span) any {
+	if c.constResolved == nil {
+		c.constResolved = map[string]any{}
+	}
+	if c.constVisiting == nil {
+		c.constVisiting = map[string]bool{}
+	}
+	if c.constCycleHit == nil {
+		c.constCycleHit = map[string]bool{}
+	}
+	if v, ok := c.constResolved[name]; ok {
+		return v
+	}
+	decl, ok := c.consts[name]
+	if !ok {
+		return map[string]any{"$ref": name}
+	}
+	if c.constVisiting[name] {
+		if !c.constCycleHit[name] {
+			c.constCycleHit[name] = true
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCyclicReference, Message: fmt.Sprintf("cyclic constant reference involving %q", name), Span: span})
+		}
+		return nil
+	}
+	c.constVisiting[name] = true
+	v := c.value(decl)
+	delete(c.constVisiting, name)
+	c.constResolved[name] = v
+	return v
 }
 
 func (c *compiler) value(v Value) any {
@@ -686,6 +930,17 @@ func (c *compiler) assignmentValue(a *Assignment) any {
 func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 	switch x := v.(type) {
 	case *Literal:
+		if x.Type == "identifier" {
+			if name, ok := x.Data.(string); ok {
+				if val, found := c.lookupLet(name); found {
+					return cloneAny(val)
+				}
+				if c.isFutureLet(name) {
+					c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("let binding %q used before its definition", name), Span: x.Span})
+					return nil
+				}
+			}
+		}
 		if sensitive || x.Sensitive {
 			return "****"
 		}
@@ -706,19 +961,28 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 		switch x.Path {
 		case "CURRENT_TIMESTAMP":
 			if !c.opts.AllowTime {
-				c.errs = append(c.errs, Diagnostic{Severity: "error", Message: "CURRENT_TIMESTAMP requires time capability", Span: x.Span})
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCapabilityRequired, Message: "CURRENT_TIMESTAMP requires time capability", Span: x.Span})
 				return nil
 			}
 			return optionsNow(c.opts).Format(time.RFC3339)
 		case "CURRENT_DATE":
 			if !c.opts.AllowTime {
-				c.errs = append(c.errs, Diagnostic{Severity: "error", Message: "CURRENT_DATE requires time capability", Span: x.Span})
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCapabilityRequired, Message: "CURRENT_DATE requires time capability", Span: x.Span})
 				return nil
 			}
 			return optionsNow(c.opts).Format("2006-01-02")
 		}
-		if cv, ok := c.consts[x.Path]; ok {
-			return c.value(cv)
+		if _, ok := c.consts[x.Path]; ok {
+			return c.resolveConst(x.Path, x.Span)
+		}
+		if head, rest, _ := strings.Cut(x.Path, "."); rest != "" {
+			if val, found := c.lookupLet(head); found {
+				if resolved := lookupValuePath(val, rest); resolved != nil {
+					return cloneAny(resolved)
+				}
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("let binding %q has no field %q", head, rest), Span: x.Span})
+				return nil
+			}
 		}
 		return map[string]any{"$ref": x.Path}
 	case *List:
@@ -729,8 +993,13 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 		return out
 	case *Object:
 		m := make(map[string]any, len(x.Fields))
+		pop := c.pushScope(x.Fields)
+		defer pop()
 		for _, n := range x.Fields {
 			switch y := n.(type) {
+			case *LetDecl:
+				c.bindLet(y)
+			case *FnDecl:
 			case *Assignment:
 				// Fast-path common literal/reference assignments inline to avoid
 				// the extra function call and reduce allocations.
@@ -743,6 +1012,19 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 					}
 					switch v := y.Value.(type) {
 					case *Literal:
+						if v.Type == "identifier" {
+							if name, ok := v.Data.(string); ok {
+								if val, found := c.lookupLet(name); found {
+									m[y.Name] = cloneAny(val)
+									continue
+								}
+								if c.isFutureLet(name) {
+									c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("let binding %q used before its definition", name), Span: v.Span})
+									m[y.Name] = nil
+									continue
+								}
+							}
+						}
 						if y.Sensitive || v.Sensitive {
 							m[y.Name] = "****"
 							continue
@@ -768,7 +1050,7 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 						switch v.Path {
 						case "CURRENT_TIMESTAMP":
 							if !c.opts.AllowTime {
-								c.errs = append(c.errs, Diagnostic{Severity: "error", Message: "CURRENT_TIMESTAMP requires time capability", Span: v.Span})
+								c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCapabilityRequired, Message: "CURRENT_TIMESTAMP requires time capability", Span: v.Span})
 								m[y.Name] = nil
 								continue
 							}
@@ -776,15 +1058,15 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 							continue
 						case "CURRENT_DATE":
 							if !c.opts.AllowTime {
-								c.errs = append(c.errs, Diagnostic{Severity: "error", Message: "CURRENT_DATE requires time capability", Span: v.Span})
+								c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCapabilityRequired, Message: "CURRENT_DATE requires time capability", Span: v.Span})
 								m[y.Name] = nil
 								continue
 							}
 							m[y.Name] = optionsNow(c.opts).Format("2006-01-02")
 							continue
 						}
-						if cv, ok := c.consts[v.Path]; ok {
-							m[y.Name] = c.value(cv)
+						if _, ok := c.consts[v.Path]; ok {
+							m[y.Name] = c.resolveConst(v.Path, v.Span)
 							continue
 						}
 						m[y.Name] = map[string]any{"$ref": v.Path}
@@ -806,6 +1088,7 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 		return m
 	case *Expr:
 		c.evalOpts.Variables = c.evalVars()
+		c.evalOpts.Functions = c.mergedFunctions()
 		v, err := EvalExpr(x.Raw, &c.evalOpts)
 		if err != nil {
 			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: err.Error(), Span: x.Span})
@@ -851,15 +1134,15 @@ func predicateRefName(raw string) (string, bool) {
 
 func (c *compiler) call(x *Call) any {
 	switch x.Name {
-	case "env", "env.required", "env.int", "env.bool", "env.float", "env.duration", "env.bytes", "env.list":
+	case "env", "env.string", "env.required", "env.int", "env.bool", "env.float", "env.duration", "env.bytes", "env.list":
 		if !c.opts.AllowEnv {
-			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: "env function requires AllowEnv capability", Span: x.Span})
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeCapabilityRequired, Message: "env function requires AllowEnv capability", Span: x.Span})
 			return nil
 		}
 		return c.envCall(x)
-	case "context", "context.required", "context.int", "context.bool", "context.float", "context.duration", "context.bytes", "context.list":
+	case "context", "context.string", "context.required", "context.int", "context.bool", "context.float", "context.duration", "context.bytes", "context.list":
 		return c.scopeCall("context", c.opts.Context, x)
-	case "session", "session.required", "session.int", "session.bool", "session.float", "session.duration", "session.bytes", "session.list":
+	case "session", "session.string", "session.required", "session.int", "session.bool", "session.float", "session.duration", "session.bytes", "session.list":
 		return c.scopeCall("session", c.opts.Session, x)
 	case "set":
 		if len(x.Args) == 1 {
@@ -906,7 +1189,96 @@ func (c *compiler) call(x *Call) any {
 	for _, a := range x.Args {
 		args = append(args, c.value(a))
 	}
+	if decl := c.lookupFn(x.Name); decl != nil {
+		v, err := c.invokeFn(decl, args, x.Span)
+		if err != nil {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: err.Error(), Span: x.Span})
+			return nil
+		}
+		return v
+	}
+	if fn := c.opts.EvalFunctions[x.Name]; fn != nil {
+		opts := c.evalOpts
+		opts.Variables = c.evalVars()
+		opts.Functions = c.mergedFunctions()
+		v, err := fn(args, &opts)
+		if err != nil {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: err.Error(), Span: x.Span})
+			return nil
+		}
+		return v
+	}
+	// Pure builtins evaluate in assignments (workers clamp(cpu*2, 2, 64));
+	// unresolved arguments keep the $call marker for later phases.
+	if builtinCallNames[x.Name] && !containsUnresolvedMarker(args) {
+		opts := c.evalOpts
+		opts.Variables = c.evalVars()
+		opts.Functions = c.mergedFunctions()
+		v, err := evalCall(x.Name, args, &opts)
+		if err != nil {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: err.Error(), Span: x.Span})
+			return nil
+		}
+		return v
+	}
+	if c.edition >= 2 || c.opts.Strict {
+		if !isKnownDocumentCall(x.Name) {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("unknown function %q", x.Name), Span: x.Span})
+			return nil
+		}
+	}
 	return map[string]any{"$call": x.Name, "args": args}
+}
+
+func containsUnresolvedMarker(args []any) bool {
+	for _, a := range args {
+		switch v := a.(type) {
+		case map[string]any:
+			for _, key := range []string{"$ref", "$call", "$expr"} {
+				if _, ok := v[key]; ok {
+					return true
+				}
+			}
+			if containsUnresolvedMarker(markerMapValues(v)) {
+				return true
+			}
+		case []any:
+			if containsUnresolvedMarker(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func markerMapValues(m map[string]any) []any {
+	out := make([]any, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
+}
+
+// isKnownDocumentCall names calls that are document constructs rather than
+// expression functions: wrappers, references and host-phase markers that
+// legitimately remain as $call in normalized output.
+func isKnownDocumentCall(name string) bool {
+	if builtinCallNames[name] {
+		return true
+	}
+	switch name {
+	case "set", "ref", "sensitive", "secret", "default", "decision", "env", "context", "session",
+		"regex", "cidr", "duration", "ip", "url", "email", "bytes", "json",
+		"case", "match", "http", "file", "enum", "list", "map", "object":
+		return true
+	}
+	for _, prefix := range []string{"env.", "context.", "session."} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	// Namespaced calls (import alias or host object) resolve elsewhere.
+	return strings.Contains(name, ".")
 }
 
 func (c *compiler) generatedCall(x *Call) (any, error) {
@@ -1048,6 +1420,7 @@ func (c *compiler) interpolate(s string) string {
 	return interpolationPattern.ReplaceAllStringFunc(s, func(match string) string {
 		expr := strings.TrimSuffix(strings.TrimPrefix(match, "${"), "}")
 		eopts.Variables = c.evalVars()
+		eopts.Functions = c.mergedFunctions()
 		v, err := EvalExpr(expr, eopts)
 		if err != nil || v == nil {
 			return match
@@ -1078,8 +1451,235 @@ func sprintValue(v any) string {
 	}
 }
 
+// pushScope opens a let/fn scope for a node list: fn declarations are
+// hoisted (visible before their definition point, enabling recursion),
+// let names are recorded as future bindings for use-before-def diagnostics
+// and bound sequentially by bindLet as emission reaches them.
+func (c *compiler) pushScope(nodes []Node) func() {
+	scope := compileScope{lets: map[string]any{}, futureLets: map[string]bool{}, fns: map[string]*FnDecl{}}
+	for _, n := range nodes {
+		switch x := n.(type) {
+		case *FnDecl:
+			if prev, dup := scope.fns[x.Name]; dup && !sameDeclarationSpan(prev.Span, x.Span) {
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate function %q", x.Name), Span: x.Span})
+			} else {
+				scope.fns[x.Name] = x
+			}
+			seenParams := map[string]bool{}
+			for _, param := range x.Params {
+				if seenParams[param.Name] {
+					c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate parameter %q in function %q", param.Name, x.Name), Span: param.Span})
+				}
+				seenParams[param.Name] = true
+				if param.Type != "" && !typeExprKnown(param.Type, c.schemaDecls, c.types) {
+					c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownType, Message: fmt.Sprintf("unknown type %q in parameter %q of function %q", typeBaseName(param.Type), param.Name, x.Name), Span: param.Span})
+				}
+			}
+			if x.ReturnType != "" && !typeExprKnown(x.ReturnType, c.schemaDecls, c.types) {
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownType, Message: fmt.Sprintf("unknown type %q in return type of function %q", typeBaseName(x.ReturnType), x.Name), Span: x.Span})
+			}
+			if _, err := CompileExpression(x.Body); err != nil {
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("invalid expression in function %q: %s", x.Name, err), Span: x.Span})
+			}
+		case *LetDecl:
+			for _, name := range x.Names {
+				scope.futureLets[name] = true
+			}
+		}
+	}
+	c.scopes = append(c.scopes, scope)
+	return func() { c.scopes = c.scopes[:len(c.scopes)-1] }
+}
+
+func (c *compiler) lookupLet(name string) (any, bool) {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		if v, ok := c.scopes[i].lets[name]; ok {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func (c *compiler) isFutureLet(name string) bool {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		if _, bound := c.scopes[i].lets[name]; bound {
+			return false
+		}
+		if c.scopes[i].futureLets[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *compiler) lookupFn(name string) *FnDecl {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		if decl, ok := c.scopes[i].fns[name]; ok {
+			return decl
+		}
+	}
+	return nil
+}
+
+// bindLet evaluates a let initializer in the current scope and binds its
+// name(s) immutably: redefinition in the same scope is a diagnostic.
+func (c *compiler) bindLet(decl *LetDecl) {
+	if len(c.scopes) == 0 {
+		c.scopes = append(c.scopes, compileScope{lets: map[string]any{}, futureLets: map[string]bool{}, fns: map[string]*FnDecl{}})
+	}
+	scope := &c.scopes[len(c.scopes)-1]
+	value := c.letValue(decl)
+	if decl.Type != "" && !decl.Destructure && !valueMatchesParamType(value, decl.Type) {
+		c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeTypeMismatch, Message: fmt.Sprintf("let binding %q must be %s", decl.Names[0], decl.Type), Span: decl.Span})
+	}
+	if decl.Destructure {
+		obj, ok := value.(map[string]any)
+		if !ok {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("let destructuring requires an object value, got %T", value), Span: decl.Span})
+			return
+		}
+		for _, name := range decl.Names {
+			field, ok := obj[name]
+			if !ok {
+				// A compiled block carries its fields under "body".
+				if body, isBody := obj["body"].(map[string]any); isBody {
+					field, ok = body[name]
+				}
+			}
+			if !ok {
+				c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("let destructuring: object has no field %q", name), Span: decl.Span})
+				continue
+			}
+			c.bindLetName(scope, name, field, decl.Span)
+		}
+		return
+	}
+	for _, name := range decl.Names {
+		c.bindLetName(scope, name, value, decl.Span)
+	}
+}
+
+func (c *compiler) bindLetName(scope *compileScope, name string, value any, span Span) {
+	if _, dup := scope.lets[name]; dup {
+		c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeDuplicateDeclaration, Message: fmt.Sprintf("duplicate let binding %q", name), Span: span})
+		return
+	}
+	scope.lets[name] = value
+}
+
+// letValue evaluates a let initializer, resolving a bare name against
+// earlier lets, constants, top-level body values and compiled blocks so
+// `let { host, port } = server` can destructure a preceding block.
+func (c *compiler) letValue(decl *LetDecl) any {
+	if lit, ok := decl.Value.(*Literal); ok && lit.Type == "identifier" {
+		if name, ok := lit.Data.(string); ok {
+			if val, found := c.lookupLet(name); found {
+				return cloneAny(val)
+			}
+			if _, isConst := c.consts[name]; isConst {
+				return c.resolveConst(name, lit.Span)
+			}
+			if val, ok := c.out.Body[name]; ok {
+				return cloneAny(val)
+			}
+			for _, block := range c.out.Blocks {
+				if block["type"] == name || block["id"] == name {
+					if body, ok := block["body"].(map[string]any); ok {
+						return cloneAny(body)
+					}
+					return cloneAny(block)
+				}
+			}
+		}
+	}
+	return c.value(decl.Value)
+}
+
+func lookupValuePath(v any, path string) any {
+	current := v
+	for _, part := range strings.Split(path, ".") {
+		obj, ok := current.(map[string]any)
+		if !ok {
+			return nil
+		}
+		current, ok = obj[part]
+		if !ok {
+			return nil
+		}
+	}
+	return current
+}
+
+// mergedFunctions exposes user fns (innermost scope wins) plus host
+// EvalFunctions to the expression evaluator.
+func (c *compiler) mergedFunctions() map[string]EvalFunction {
+	hasFns := false
+	for _, scope := range c.scopes {
+		if len(scope.fns) > 0 {
+			hasFns = true
+			break
+		}
+	}
+	if !hasFns {
+		return c.opts.EvalFunctions
+	}
+	out := make(map[string]EvalFunction, len(c.opts.EvalFunctions)+4)
+	for name, fn := range c.opts.EvalFunctions {
+		out[name] = fn
+	}
+	for _, scope := range c.scopes {
+		for name, decl := range scope.fns {
+			decl := decl
+			out[name] = func(args []any, opts *EvalOptions) (any, error) {
+				return c.invokeFn(decl, args, decl.Span)
+			}
+		}
+	}
+	return out
+}
+
+// invokeFn calls a user function: arity and declared types are checked,
+// the body evaluates with arguments, visible lets/constants and the
+// capabilities already granted to this compilation, and recursion is
+// depth-limited. Functions are pure beyond those granted capabilities.
+func (c *compiler) invokeFn(decl *FnDecl, args []any, span Span) (any, error) {
+	if len(args) != len(decl.Params) {
+		return nil, fmt.Errorf("function %q requires %d arguments, got %d", decl.Name, len(decl.Params), len(args))
+	}
+	for i, param := range decl.Params {
+		if param.Type != "" && !valueMatchesParamType(args[i], param.Type) {
+			return nil, fmt.Errorf("function %q argument %q must be %s, got %T", decl.Name, param.Name, param.Type, args[i])
+		}
+	}
+	if c.fnDepth >= maxFnCallDepth {
+		return nil, fmt.Errorf("function call depth exceeds limit %d (recursive function %q?)", maxFnCallDepth, decl.Name)
+	}
+	c.fnDepth++
+	defer func() { c.fnDepth-- }()
+	vars := c.evalVars()
+	for i, param := range decl.Params {
+		vars[param.Name] = args[i]
+	}
+	opts := c.evalOpts
+	opts.Variables = vars
+	opts.Functions = c.mergedFunctions()
+	v, err := EvalExpr(decl.Body, &opts)
+	if err != nil {
+		return nil, fmt.Errorf("in function %q: %w", decl.Name, err)
+	}
+	if decl.ReturnType != "" && !valueMatchesParamType(v, decl.ReturnType) {
+		return nil, fmt.Errorf("function %q must return %s, got %T", decl.Name, decl.ReturnType, v)
+	}
+	return v, nil
+}
+
 func (c *compiler) evalVars() map[string]any {
 	vars := c.varsMap()
+	for _, scope := range c.scopes {
+		for name, val := range scope.lets {
+			vars[name] = val
+		}
+	}
 	vars["config"] = c.configWrapper()
 	vars["app"] = c.out.Body
 	vars["const"] = c.out.Constants
@@ -1144,7 +1744,7 @@ func (c *compiler) envCall(x *Call) any {
 	val, ok := c.opts.Env(key)
 	if !ok {
 		if x.Name == "env.required" {
-			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: fmt.Sprintf("required env %q is not set", key), Span: x.Span})
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeMissingEnv, Message: fmt.Sprintf("required env %q is not set", key), Span: x.Span})
 			return nil
 		}
 		if len(x.Args) > 1 {
@@ -1250,8 +1850,10 @@ func (c *compiler) applyProfile() {
 	if c.opts.Profile == "" {
 		return
 	}
+	found := false
 	for _, b := range c.out.Blocks {
 		if b["type"] == "profile" && b["id"] == c.opts.Profile {
+			found = true
 			if body, ok := b["body"].(map[string]any); ok {
 				for k, v := range body {
 					if k == "override" {
@@ -1262,6 +1864,23 @@ func (c *compiler) applyProfile() {
 			}
 		}
 	}
+	if !found {
+		// Deployment-wide profile selection is tolerant of documents that
+		// define no profiles at all; a document that defines profiles but
+		// not the requested one is almost certainly a typo.
+		definesProfiles := false
+		for _, b := range c.out.Blocks {
+			if b["type"] == "profile" {
+				definesProfiles = true
+				break
+			}
+		}
+		severity := "warning"
+		if definesProfiles {
+			severity = "error"
+		}
+		c.errs = append(c.errs, Diagnostic{Severity: severity, Code: CodeUnknownReference, Message: fmt.Sprintf("unknown profile %q", c.opts.Profile)})
+	}
 }
 
 func (c *compiler) applyOverrides() {
@@ -1271,17 +1890,34 @@ func (c *compiler) applyOverrides() {
 		if len(parts) != 2 {
 			if existing, ok := c.out.Body[target].(map[string]any); ok {
 				mergeMap(existing, body)
-			} else {
-				c.out.Body[target] = body
+				return
 			}
+			// A single-name override targets a block of that type or a body
+			// entry; anything else is a typo, not a new section.
+			for _, block := range c.out.Blocks {
+				if block["type"] == target && block["type"] != "override" {
+					c.out.Body[target] = body
+					return
+				}
+			}
+			if _, ok := c.out.Body[target]; ok {
+				c.out.Body[target] = body
+				return
+			}
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("override target %q does not exist", target)})
 			return
 		}
+		matched := false
 		for _, block := range c.out.Blocks {
 			if block["type"] == parts[0] && block["id"] == parts[1] {
+				matched = true
 				if dst, ok := block["body"].(map[string]any); ok {
 					mergeMap(dst, body)
 				}
 			}
+		}
+		if !matched {
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeUnknownReference, Message: fmt.Sprintf("override target %q does not exist", target)})
 		}
 	}
 	for _, block := range c.out.Blocks {
@@ -1552,25 +2188,6 @@ func schemaFieldToMap(f SchemaField, c *compiler) map[string]any {
 	return m
 }
 
-func schemaToMapOld(s *SchemaDecl, c *compiler) any {
-	fields := make([]map[string]any, 0, len(s.Fields))
-	for _, f := range s.Fields {
-		m := map[string]any{"name": f.Name, "type": f.Type, "required": f.Required}
-		if f.Default != nil {
-			m["default"] = c.value(f.Default)
-		}
-		if len(f.Enum) > 0 {
-			var vals []any
-			for _, v := range f.Enum {
-				vals = append(vals, c.value(v))
-			}
-			m["enum"] = vals
-		}
-		fields = append(fields, m)
-	}
-	return map[string]any{"fields": fields}
-}
-
 func CompileBytes(src []byte, opts *Options) (*Normalized, error) {
 	doc, err := Parse(src)
 	if err != nil {
@@ -1584,17 +2201,20 @@ func CompileFile(path string, opts *Options) (*Normalized, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts == nil {
-		opts = &Options{}
+	optsCopy := Options{}
+	if opts != nil {
+		optsCopy = *opts
 	}
-	opts.BaseDir = filepath.Dir(path)
-	return Compile(doc, opts)
+	optsCopy.BaseDir = filepath.Dir(path)
+	return Compile(doc, &optsCopy)
 }
 
 func ResolveDocument(doc *Document, opts *Options) (*Document, []Diagnostic) {
-	if opts == nil {
-		opts = &Options{}
+	optsCopy := Options{}
+	if opts != nil {
+		optsCopy = *opts
 	}
+	opts = &optsCopy
 	if opts.BaseDir == "" && doc.File != "" && doc.File != "<input>" {
 		opts.BaseDir = filepath.Dir(doc.File)
 	}

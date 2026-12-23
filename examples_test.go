@@ -103,12 +103,16 @@ func TestFeatureExamplesCompile(t *testing.T) {
 			return nil
 		}
 		t.Run(path, func(t *testing.T) {
+			profile := ""
+			if data, err := os.ReadFile(path); err == nil && (strings.Contains(string(data), `profile "prod"`) || strings.Contains(string(data), "profile prod")) {
+				profile = "prod"
+			}
 			if _, err := CompileFile(path, &Options{
 				AllowEnv:       true,
 				AllowTime:      true,
 				ResolveImports: true,
 				ResolveModules: true,
-				Profile:        "prod",
+				Profile:        profile,
 				Env:            env,
 				Context:        exampleContext(),
 				Session:        exampleSession(),

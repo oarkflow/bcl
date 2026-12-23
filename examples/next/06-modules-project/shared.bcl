@@ -1,0 +1,6 @@
+const DEFAULT_REGION = "NP"
+
+schema service {
+  required name string
+  optional region string default "NP"
+}

@@ -87,6 +87,54 @@ type ConstDecl struct {
 func (*ConstDecl) node()           {}
 func (c *ConstDecl) GetSpan() Span { return c.Span }
 
+// LetDecl is an immutable, sequentially-scoped local binding:
+//
+//	let workers = clamp(cpu * 2, 2, 64)
+//	let { host, port } = server
+//
+// A let is visible to later declarations in the same block (and nested
+// blocks) after its definition point, never before it, and cannot be
+// redefined in the same scope. It is not emitted into the normalized
+// document body; it exists only to compute other values.
+type LetDecl struct {
+	Names       []string `json:"names"`
+	Destructure bool     `json:"destructure,omitempty"`
+	Type        string   `json:"type,omitempty"`
+	Value       Value    `json:"value"`
+	Span        Span     `json:"span,omitempty"`
+}
+
+func (*LetDecl) node()           {}
+func (l *LetDecl) GetSpan() Span { return l.Span }
+
+// FnParam is one parameter of a FnDecl. Type may be empty (untyped).
+type FnParam struct {
+	Name string `json:"name"`
+	Type string `json:"type,omitempty"`
+	Span Span   `json:"span,omitempty"`
+}
+
+// FnDecl is a pure user function:
+//
+//	fn worker_count(cpu int, memory_gb float) int => clamp(cpu * 2, 2, 64)
+//	fn double(n) { return n * 2 }
+//
+// Functions are hoisted within their containing scope (so recursion and
+// mutual recursion work), are callable from assignments, expressions and
+// conditions compiled in that scope, and evaluate their body with only
+// their arguments, visible lets/constants, and capabilities the caller
+// already granted. Recursion is depth-limited at call time.
+type FnDecl struct {
+	Name       string    `json:"name"`
+	Params     []FnParam `json:"params,omitempty"`
+	ReturnType string    `json:"return_type,omitempty"`
+	Body       string    `json:"body"`
+	Span       Span      `json:"span,omitempty"`
+}
+
+func (*FnDecl) node()           {}
+func (f *FnDecl) GetSpan() Span { return f.Span }
+
 type ImportDecl struct {
 	Path  string `json:"path"`
 	Alias string `json:"alias,omitempty"`
@@ -322,6 +370,7 @@ type Normalized struct {
 	Body        map[string]any      `json:"body,omitempty"`
 	Blocks      []map[string]any    `json:"blocks,omitempty"`
 	Constants   map[string]any      `json:"constants,omitempty"`
+	Functions   map[string]any      `json:"functions,omitempty"`
 	Params      map[string]any      `json:"params,omitempty"`
 	Predicates  map[string]any      `json:"predicates,omitempty"`
 	Tests       []map[string]any    `json:"tests,omitempty"`
@@ -370,9 +419,107 @@ type TypeDecl struct {
 	Span Span   `json:"span,omitempty"`
 }
 
+// sensitiveFieldNames collects schema field names marked sensitive, keyed by
+// schema name, plus the union across schemas for body-level redaction.
+func (n *Normalized) sensitiveFieldNames() (bySchema map[string]map[string]bool, all map[string]bool) {
+	bySchema = map[string]map[string]bool{}
+	all = map[string]bool{}
+	for schemaName, raw := range n.Schemas {
+		schema, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		fields := schemaFieldsFromAny(schema["fields"])
+		var collect func([]map[string]any)
+		collect = func(fields []map[string]any) {
+			for _, f := range fields {
+				if sensitive, _ := f["sensitive"].(bool); sensitive {
+					name := fieldName(f)
+					if bySchema[schemaName] == nil {
+						bySchema[schemaName] = map[string]bool{}
+					}
+					bySchema[schemaName][name] = true
+					all[name] = true
+				}
+				collect(schemaFieldsFromAny(f["fields"]))
+			}
+		}
+		collect(fields)
+	}
+	return bySchema, all
+}
+
+// redactNormalized replaces sensitive schema field values with "****" in
+// place. Blocks are redacted by their schema; body maps by field name.
+func redactNormalized(n *Normalized) {
+	if n == nil {
+		return
+	}
+	bySchema, all := n.sensitiveFieldNames()
+	if len(all) == 0 {
+		return
+	}
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch x := v.(type) {
+		case map[string]any:
+			// A compiled block: redact its body's sensitive fields by schema.
+			if typ, ok := x["type"].(string); ok {
+				if body, ok := x["body"].(map[string]any); ok {
+					for name := range bySchema[typ] {
+						if _, present := body[name]; present {
+							body[name] = "****"
+						}
+					}
+				}
+			}
+			for k, val := range x {
+				if all[k] && k != "type" && k != "id" {
+					// Only redact leaf values by name; a same-named section
+					// map is walked so its own sensitive leaves are caught.
+					if _, isMap := val.(map[string]any); !isMap {
+						if _, isList := val.([]any); !isList {
+							x[k] = "****"
+							continue
+						}
+					}
+				}
+				x[k] = walk(val)
+			}
+			return x
+		case []any:
+			for i, item := range x {
+				x[i] = walk(item)
+			}
+			return x
+		default:
+			return v
+		}
+	}
+	if n.Body != nil {
+		walk(n.Body)
+	}
+	for _, b := range n.Blocks {
+		walk(b)
+	}
+	for _, ns := range n.Namespaces {
+		walk(ns)
+	}
+}
+
 func (n *Normalized) JSON(redact bool) ([]byte, error) {
 	if redact {
-		cp := *n
+		// Deep-copy through JSON so redaction never mutates the caller's
+		// normalized document, then redact sensitive schema fields.
+		raw, err := json.Marshal(n)
+		if err != nil {
+			return nil, err
+		}
+		var cp Normalized
+		if err := json.Unmarshal(raw, &cp); err != nil {
+			return nil, err
+		}
+		redactNormalized(&cp)
 		return json.MarshalIndent(&cp, "", "  ")
 	}
 	return json.MarshalIndent(n, "", "  ")

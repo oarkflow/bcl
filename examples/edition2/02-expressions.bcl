@@ -1,0 +1,24 @@
+bcl { edition 2 strict true }
+
+let prices = [100, 250, 80, 400]
+let expensive = [for p in prices if p > 90 => p]
+let doubled = map(prices, p => p * 2)
+let total = reduce(prices, (acc, p) => acc + p, 0)
+let maybe = { name "api" }
+let fallback_name = maybe ?.name ?? "unknown"
+let span = 1..5
+
+app {
+  expensive expensive
+  doubled doubled
+  total total
+  fallback_name fallback_name
+  span span
+  piped "  Hello BCL  " |> trim() |> lower()
+}
+
+test "expressions" {
+  assert app.total == 830
+  assert app.fallback_name == "api"
+  assert app.piped == "hello bcl"
+}

@@ -1,0 +1,26 @@
+bcl {
+  version "1.0"
+  strict true
+}
+
+engine {
+  workers 8
+  cache_ttl 5m
+  debug false
+}
+
+profile "dev" {
+  override engine {
+    workers 2
+    debug true
+  }
+}
+
+profile "prod" {
+  override engine {
+    workers 16
+    cache_ttl 10m
+  }
+}
+
+active_profile "prod"
