@@ -24,8 +24,18 @@ tags ["api", "internal"]
 limits { requests_per_minute 6000 }
 ```
 
-- A block is `type { ... }` or `type "id" { ... }`.
+- A block is `type { ... }` or `type "id" { ... }`. Named blocks nest:
+  `protocol amqp { message frame { ... } }` is a `message` block inside a
+  `protocol` block, never raw text.
 - An assignment is `name value` (also `name = value` and `name: value`).
+- An unnamed `name { ... }` is an object assignment; a `schema name`
+  validates it exactly like a named block (required fields, types, and —
+  in strict mode — unknown fields). A schema never silently validates
+  nothing.
+- Every statement must parse as a declaration. Text the parser cannot
+  read as a declaration (top-level garbage, a swallowed block) is an
+  error (`BCL0001`/`BCL0300`) with a position, never silently dropped
+  into a `$expr` marker.
 - Dotted assignments build nested structure: `applicant.score 780`.
 - Comments start with `#` or `//`; block comments use `/* ... */`. The
   formatter preserves comments and declaration order.
@@ -57,7 +67,12 @@ bcl lint --json app.bcl
 
 ## Expressions and conditions
 
-Expressions appear in assignments, conditions and interpolation:
+Expressions appear in assignments, conditions and interpolation. In
+edition 2 an assignment value may be a full expression and is evaluated:
+`workers 4 * 2` assigns 8. An expression is never truncated to its first
+operand — a bare operator where a field name belongs (`* 2` left over
+from a truncated assignment) is an error. Compute shared values with
+`let` (`let total = reduce(prices, (acc, p) => acc + p, 0)`).
 
 ```bcl
 rule "large-invoice-review" {
@@ -161,3 +176,11 @@ keep_blank_lines false
 Diagnostics carry stable codes (`error[BCL0100]: duplicate ...`). Look any
 code up with `bcl codes` or `bcl explain BCL0100`; emit machine-readable
 diagnostics with `bcl validate --json`.
+
+Strict mode (`bcl { strict true }` or `-strict` / `Options.Strict`)
+additionally rejects duplicate assignments in one scope (the repeatable
+command assignments `action`/`emit`/`ref` are a collection idiom and stay
+legal), unknown schema fields, and unknown function calls. Duplicate
+named blocks are always an error. The formatter refuses unbalanced
+input instead of formatting it green, and `bcl fmt` fails on statements
+that would be silently dropped or truncated.

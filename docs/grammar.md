@@ -18,7 +18,17 @@ Grammar rules that already hold for current documents:
   (also `=` and `:` separators).
 - Expressions include arithmetic, comparison, boolean and word operators
   (`IN`, `HAS_ANY`, `BETWEEN ... AND ...`, `LIKE`, `MATCHES`, ...), calls,
-  indexing, ternary and `match` pattern expressions.
+  indexing, ternary and `match` pattern expressions. In edition 2 an
+  assignment value may be a full expression (`workers 4 * 2`); it is
+  evaluated whole, never truncated to the first operand.
+- Named blocks nest (`protocol amqp { message frame { ... } }`); a block
+  is never captured as raw expression text. A statement that does not
+  parse as a declaration is a positioned error, not a silent `$expr`.
+- An unnamed `name { ... }` is an object assignment, and `schema name`
+  validates it like a named block.
+- Strict mode rejects duplicate assignments in one scope (except the
+  repeatable `action`/`emit`/`ref` command assignments) and unknown schema
+  fields; duplicate named blocks are always an error.
 - Nesting is capped at `bcl.MaxNestingDepth` (512); deeper documents are
   refused with diagnostic `BCL0010`.
 

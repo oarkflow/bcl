@@ -1,6 +1,36 @@
-node_modules
+# Build output
+/bin/
+/bcl
+/bcl-lsp
+*.exe
 *.test
 *.out
+cpu.out
+cpu*.out
+mem.out
+mem*.out
+*.prof
+coverage.out
+cover.out
+
+# Editor / OS
 .DS_Store
-testdata
-bin
+__MACOSX/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+editors/vscode/bin/
+editors/vscode/node_modules/
+editors/vscode/out/
+*.vsix
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Go caches (normally outside the tree, ignored if redirected here)
+.gocache/
+.gomodcache/

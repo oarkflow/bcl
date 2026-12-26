@@ -529,7 +529,13 @@ func (p *parser) parseNode() Node {
 			return p.parseFn()
 		}
 	case "import":
-		return p.parseImport()
+		// `import <id> { ... }` is a block whose type happens to be a
+		// keyword, not an import declaration (which requires a string
+		// path); let the generic block path below handle it. (Here the
+		// name token is not yet consumed, hence peekN offsets.)
+		if !(p.peekN(1).kind == tokIdent && p.peekN(2).kind == tokLBrace) {
+			return p.parseImport()
+		}
 	case "param":
 		if p.peekN(1).kind == tokIdent {
 			return p.parseParam()
@@ -546,9 +552,10 @@ func (p *parser) parseNode() Node {
 		if p.peekN(1).kind == tokIdent && p.peekN(2).kind == tokEqual {
 			return p.parseTypeDecl()
 		}
-		if p.peekN(1).kind == tokIdent {
+		if p.peekN(1).kind == tokIdent && p.peekN(2).kind != tokLBrace {
 			return p.parseLineStringAssignment(p.next())
 		}
+		// `type <id> { ... }` is a block, not a line-string assignment.
 	}
 	name := p.next()
 	name.text = strings.TrimSuffix(name.text, ":")
@@ -567,13 +574,22 @@ func (p *parser) parseNode() Node {
 	if name.text == "when" && p.peek().kind != tokLBrace && p.conditionalBlockAhead() {
 		return p.parseConditionalBlock(name)
 	}
-	if strings.EqualFold(name.text, "not") && p.peek().kind != tokLBrace && p.peek().kind != tokEqual {
+	if strings.EqualFold(name.text, "not") && p.peek().kind != tokLBrace && p.peek().kind != tokEqual && !p.namedBlockAhead() {
 		return p.parseExprNode(name)
 	}
-	if p.peek().kind == tokLParen {
+	if p.peek().kind == tokLParen && p.peek().span.Start.Offset <= name.span.End.Offset {
+		// `name(args)` with no gap is a call statement. With a gap
+		// (`x (4 + 2)`) it is an assignment of a parenthesized
+		// expression — the form diagnostics themselves suggest — so
+		// fall through to the assignment path below.
 		return p.parseExprNode(name)
 	}
-	if isCommandStatement(name.text) {
+	// Command-statement keywords (map/field/include) are also legitimate
+	// block types: `map basic { ... }`, `field type { ... }` and the
+	// unnamed `include { ... }` must parse as blocks, not raw $expr.
+	// Only the non-block command forms (`map "x" to y`, `field user_uid`,
+	// `include "path"`) stay command statements.
+	if isCommandStatement(name.text) && p.peek().kind != tokLBrace && !p.namedBlockAhead() {
 		return p.parseExprNode(name)
 	}
 	if p.peek().kind == tokDot && p.dottedAssignmentAhead() {
@@ -729,8 +745,31 @@ func (p *parser) parseConditionalBlock(first token) Node {
 	return p.allocBlock(Block{Type: first.text, ID: cond.Raw, Body: body, Span: spanJoin(start, bodyStart.span)})
 }
 
+// namedBlockAhead reports whether the upcoming tokens are `<id> {`, the
+// tail of a named block `type id { ... }` whose type token has already
+// been consumed. It is the disambiguator that lets builtin/keyword names
+// (map, field, include, not, import, type, ...) serve as block types
+// without disturbing their statement/declaration forms, which never have
+// an identifier/string/number immediately followed by '{'.
+func (p *parser) namedBlockAhead() bool {
+	id := p.peek()
+	if id.kind != tokIdent && id.kind != tokString && id.kind != tokNumber {
+		return false
+	}
+	return p.peekN(1).kind == tokLBrace
+}
+
 func (p *parser) startsExpressionAfterName() bool {
 	t := p.peek()
+	// A unary !/+ after a field name is an assignment value
+	// (`x !true`, `x +5`), not an expression statement — unless it is
+	// a compound assignment (`score += 1`, operator followed by '=').
+	// Spaced `-` stays an expression statement (`x - 5` is subtraction
+	// syntax and errors as such; `x -5` is the negative literal).
+	if t.kind == tokOperator && (t.text == "!" || t.text == "+") &&
+		p.peekN(1).kind != tokEqual {
+		return false
+	}
 	return t.kind == tokDot || t.kind == tokOperator || (t.kind == tokIdent && isExprOperator(t.text))
 }
 
@@ -766,6 +805,7 @@ func (p *parser) parseDottedAssignment(first token) Node {
 
 func (p *parser) parseExprNode(first token) Node {
 	start := first.span
+	startIdx := p.pos - 1 // first token already consumed by every caller
 	depth := 0
 	rawStart := first.span.Start.Offset
 	rawEnd := first.span.End.Offset
@@ -787,6 +827,29 @@ func (p *parser) parseExprNode(first token) Node {
 		end = p.toks[p.pos-1].span
 	}
 	out := p.allocExpr(Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, end)})
+	// An expression statement that starts with an operator/paren/not but
+	// contains no operand at all (`!!!`, `---`, `(((`, a lone `!`) is
+	// garbage, not an expression: it previously slipped through as a
+	// silent $expr because validation filters "unexpected expression
+	// token" errors. Report it here, with position. Lines containing
+	// operands are left alone — juxtaposed conditions (`!a !b`) and
+	// command statements are validated elsewhere.
+	if first.kind == tokOperator || first.kind == tokLParen || strings.EqualFold(first.text, "not") {
+		hasOperand := false
+		for i := startIdx; i < p.pos && i < len(p.toks); i++ {
+			switch p.toks[i].kind {
+			case tokIdent, tokNumber, tokString, tokHeredoc:
+				if !strings.EqualFold(p.toks[i].text, "not") {
+					hasOperand = true
+				}
+			}
+		}
+		if !hasOperand {
+			if _, err := CompileExpression(out.Raw); err != nil {
+				p.errorCode(first, CodeInvalidExpression, "invalid expression: "+err.Error())
+			}
+		}
+	}
 	return p.allocAssignment(Assignment{Name: "$expr", Value: out, Span: out.Span})
 }
 
@@ -884,7 +947,7 @@ func (p *parser) parseLet() Node {
 		p.errorCode(p.peek(), CodeSyntaxValue, "expected value after '=' in let declaration")
 		return decl
 	}
-	decl.Value = p.parseValueUntilLine()
+	decl.Value = p.parseBindingValue()
 	decl.Span = spanJoin(start.span, decl.Value.GetSpan())
 	return decl
 }
@@ -1114,14 +1177,14 @@ func (p *parser) parseParam() Node {
 			key := p.expect(tokIdent, "expected param option")
 			switch key.text {
 			case "required":
-				v := p.parseValueUntilLine()
+				v := p.parseBindingValue()
 				if lit, ok := v.(*Literal); ok {
 					if b, ok := lit.Data.(bool); ok {
 						param.Required = b
 					}
 				}
 			case "default":
-				param.Default = p.parseValueUntilLine()
+				param.Default = p.parseBindingValue()
 			case "description", "doc":
 				param.Description = p.schemaStringClause()
 			default:
@@ -1148,7 +1211,7 @@ func (p *parser) parseConst() Node {
 	if p.peek().kind == tokEqual {
 		p.next()
 	}
-	v := p.parseValueUntilLine()
+	v := p.parseBindingValue()
 	return p.allocConst(ConstDecl{Name: name.text, Value: v, Span: spanJoin(start.span, v.GetSpan())})
 }
 
@@ -1221,7 +1284,7 @@ func (p *parser) parseSchemaOptionsBlock() map[string]Value {
 			options[name.text] = p.allocLiteral(Literal{Type: "bool", Data: true, Span: name.span})
 			continue
 		}
-		options[name.text] = p.parseValueUntilLine()
+		options[name.text] = p.parseBindingValue()
 	}
 }
 
@@ -1487,6 +1550,14 @@ func (p *parser) parseSchemaField() SchemaField {
 		field.Type = "enum"
 	}
 	for p.peek().kind != tokNewline && p.peek().kind != tokRBrace && p.peek().kind != tokEOF {
+		// One-line schemas: `required address string optional workers int`
+		// — a required/optional after this field's type/clauses starts
+		// the next field, it is not a clause of this one. (Previously it
+		// hit the unknown-clause path and skipLineTail swallowed the
+		// rest of the line, silently dropping the following fields.)
+		if p.peek().kind == tokIdent && (p.peek().text == "required" || p.peek().text == "optional") {
+			break
+		}
 		if p.peek().kind == tokLBrace {
 			p.next()
 			for {
@@ -2034,11 +2105,108 @@ func isSchemaClause(s string) bool {
 	}
 }
 
+// parseBindingValue is parseValueUntilLine for let/const/param/schema
+// option bindings, where no operator-continuation merging exists in the
+// compiler, so `*`/`**` must make the whole line an expression
+// (`let t = 30 * 2`). Plain assignments keep the split-and-merge path,
+// which preserves integral types (`workers 4 * 2` is int64 8).
+func (p *parser) parseBindingValue() Value {
+	if p.isExpressionLine(true) {
+		return p.parseExprLine()
+	}
+	return p.parseValueUntilLine()
+}
+
 func (p *parser) parseValueUntilLine() Value {
-	if p.isExpressionLine() {
+	// A parenthesized or unary-prefixed value (`x (4 + 2)`, `x !true`,
+	// `let t = (30 * 2)`) is a bounded primary: capture just it so a
+	// following field on the same line (`app { x !true y 3 }`) is not
+	// swallowed. Only when a binary operator continues the expression
+	// (`(4 + 2) * 3`, `!true && false`) is the whole line the value.
+	if t := p.peek(); t.kind == tokLParen ||
+		(t.kind == tokOperator && (t.text == "!" || t.text == "+" || t.text == "-")) {
+		if end := p.scanPrimaryEnd(p.pos); end > p.pos && !isBinaryOperatorToken(p.toks[end]) {
+			return p.parseValue()
+		}
+		return p.parseExprLine()
+	}
+	if p.isExpressionLine(false) {
 		return p.parseExprLine()
 	}
 	return p.parseValue()
+}
+
+// isBinaryOperatorToken reports whether t can continue an expression
+// after a primary operand. `*`/`**` lex as identifiers (glob patterns),
+// so they are matched by text.
+func isBinaryOperatorToken(t token) bool {
+	if t.kind == tokOperator {
+		return true
+	}
+	return t.kind == tokIdent && (t.text == "*" || t.text == "**" || isExprOperator(t.text))
+}
+
+// scanPrimaryEnd returns the token index just past the primary expression
+// starting at i (unary prefixes, literal/reference/call, parenthesized,
+// list/object, postfix .field and [index]), or i if there is none.
+func (p *parser) scanPrimaryEnd(i int) int {
+	for i < len(p.toks) && p.toks[i].kind == tokOperator &&
+		(p.toks[i].text == "!" || p.toks[i].text == "+" || p.toks[i].text == "-") {
+		i++
+	}
+	if i >= len(p.toks) {
+		return i
+	}
+	switch p.toks[i].kind {
+	case tokLParen, tokLBracket, tokLBrace:
+		i = p.scanBalancedEnd(i)
+	case tokIdent, tokString, tokNumber, tokHeredoc:
+		i++
+		// Dotted reference path.
+		for i+1 < len(p.toks) && p.toks[i].kind == tokDot && p.toks[i+1].kind == tokIdent {
+			i += 2
+		}
+		// Call arguments.
+		if i < len(p.toks) && p.toks[i].kind == tokLParen {
+			i = p.scanBalancedEnd(i)
+		}
+	default:
+		return i
+	}
+	// Postfix .field / [index] / call.
+	for i < len(p.toks) {
+		if p.toks[i].kind == tokDot && i+1 < len(p.toks) && p.toks[i+1].kind == tokIdent {
+			i += 2
+			continue
+		}
+		if p.toks[i].kind == tokLBracket || p.toks[i].kind == tokLParen {
+			i = p.scanBalancedEnd(i)
+			continue
+		}
+		break
+	}
+	return i
+}
+
+// scanBalancedEnd returns the index just past the bracket group opening
+// at i, or len(toks) if it never closes.
+func (p *parser) scanBalancedEnd(i int) int {
+	depth := 0
+	for i < len(p.toks) {
+		switch p.toks[i].kind {
+		case tokLParen, tokLBracket, tokLBrace:
+			depth++
+		case tokRParen, tokRBracket, tokRBrace:
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		case tokEOF:
+			return i
+		}
+		i++
+	}
+	return i
 }
 
 func (p *parser) parseValue() Value {
@@ -2077,10 +2245,38 @@ func (p *parser) parseValue() Value {
 	case tokLBrace:
 		body := p.parseNodes(tokRBrace)
 		return p.allocObject(Object{Fields: body, Span: t.span})
+	case tokLParen:
+		// Parenthesized expression value: `x (4 + 2)`, `let t = (30 * 2)`.
+		return p.capturePrimaryExpr(t)
+	case tokOperator:
+		if t.text == "!" || t.text == "+" || t.text == "-" {
+			// Unary expression value: `x !true`, `x +5`, `x -flag`.
+			return p.capturePrimaryExpr(t)
+		}
+		p.errorCode(t, CodeSyntaxValue, "expected value")
+		return p.allocLiteral(Literal{Type: "null", Data: nil, Span: t.span})
 	default:
 		p.errorCode(t, CodeSyntaxValue, "expected value")
 		return p.allocLiteral(Literal{Type: "null", Data: nil, Span: t.span})
 	}
+}
+
+// capturePrimaryExpr captures the bounded primary expression whose first
+// token (already consumed) is first, as an Expr value for the evaluator.
+func (p *parser) capturePrimaryExpr(first token) Value {
+	end := p.scanPrimaryEnd(p.pos - 1)
+	if end <= p.pos {
+		end = p.pos
+	}
+	rawEnd := first.span.End.Offset
+	for p.pos < end {
+		rawEnd = p.next().span.End.Offset
+	}
+	sp := first.span
+	if p.pos > 0 {
+		sp = spanJoin(sp, p.toks[p.pos-1].span)
+	}
+	return p.allocExpr(Expr{Raw: p.rawExpr(first.span.Start.Offset, rawEnd), Span: sp})
 }
 
 func (p *parser) parseList(start token) Value {
@@ -2177,7 +2373,7 @@ func (p *parser) parseExprLine() Value {
 	return p.allocExpr(Expr{Raw: p.rawExpr(rawStart, rawEnd), Span: spanJoin(start, end)})
 }
 
-func (p *parser) isExpressionLine() bool {
+func (p *parser) isExpressionLine(starExpr bool) bool {
 	if p.peek().kind == tokIdent && p.peek().text == "match" {
 		return true
 	}
@@ -2205,6 +2401,13 @@ func (p *parser) isExpressionLine() bool {
 			return false
 		}
 		if depth == 0 && (t.kind == tokOperator || (t.kind == tokIdent && isExprOperator(t.text))) {
+			return true
+		}
+		// `*`/`**` lex as identifiers (glob patterns), so a bare one
+		// after a left operand is multiplication/power, not a field:
+		// `let t = 30 * 2` is an expression line. A leading `*` stays
+		// a wildcard value (`host *`).
+		if starExpr && depth == 0 && i > p.pos && t.kind == tokIdent && (t.text == "*" || t.text == "**") {
 			return true
 		}
 		if t.kind == tokLBracket || t.kind == tokLParen || t.kind == tokLBrace {
@@ -2780,7 +2983,11 @@ func isCommandStatement(s string) bool {
 
 func isKnownBlock(s string) bool {
 	switch s {
-	case "bcl", "namespace", "profile", "module", "override", "runtime", "evaluation", "audit", "context", "session", "all", "any", "not", "none":
+	case "bcl", "namespace", "profile", "module", "override", "runtime", "evaluation", "audit", "context", "session", "all", "any", "not", "none",
+		// Command-statement keywords and "errors" in unnamed block form
+		// (`include { ... }`, `errors { ... }`) are blocks, not raw
+		// $expr captures or plain assignment objects.
+		"map", "field", "include", "errors":
 		return true
 	default:
 		return false

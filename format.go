@@ -12,7 +12,8 @@ import (
 // whitespace between tokens is normalized, and runs of blank lines are
 // collapsed. Comments, declaration order, and every token's original text are
 // preserved, so formatting never changes what a document means. It works on any
-// lexically valid file, including one the parser or validator still rejects.
+// lexically valid file with balanced brackets, including one the validator
+// still rejects; unbalanced input is an error, not a silent pass.
 //
 // Use Canonicalize for the AST-driven rewrite, which normalizes and sorts
 // declarations but drops comments.
@@ -36,6 +37,14 @@ func Canonicalize(src []byte) ([]byte, error) {
 	doc, err := Parse(src)
 	if err != nil {
 		return nil, err
+	}
+	// A swallowed statement ($expr / operator assignment) has no canonical
+	// form: writing it back would emit invalid BCL ("$expr !!!"). Refuse
+	// instead of silently producing output that does not re-parse.
+	var diags []Diagnostic
+	validateSwallowedStatements(doc.Items, false, &diags)
+	if len(diags) > 0 {
+		return nil, ErrorList(diags)
 	}
 	return formatDocument(doc, len(src)+len(src)/8)
 }

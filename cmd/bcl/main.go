@@ -77,6 +77,11 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
+		// `bcl <command> --help` is a success, not a failure: commands
+		// using ContinueOnError surface flag.ErrHelp here.
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -110,6 +115,9 @@ func runFmt(args []string) error {
 		}
 		formatOpts, err := formatOptionsFor(path, configs, explicit, *indent, *tabs)
 		if err != nil {
+			return err
+		}
+		if err := rejectSwallowedForFmt(path, src); err != nil {
 			return err
 		}
 		var out []byte
@@ -738,4 +746,22 @@ func hasErrors(diags []bcl.Diagnostic) error {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: bcl <version|check|get|eval|convert|codes|init|fmt|lint|validate|compile|domain|explain|simulate|test|export|codegen|docs|migrate|modules|project|decision|serve|studio|release> [args]")
 	fmt.Fprintln(os.Stderr, "capability flags: commands that compile/evaluate accept -allow-env and -allow-time; defaults preserve historical per-command behaviour (see docs/cli.md), pass -allow-env=false to deny")
+}
+
+// rejectSwallowedForFmt makes `bcl fmt` (and fmt --check in CI) fail on
+// source whose statements would be silently dropped or truncated
+// (top-level garbage, swallowed blocks, truncated expression
+// assignments) instead of formatting it and exiting 0. Other validation
+// problems do not block formatting a work in progress.
+func rejectSwallowedForFmt(path string, src []byte) error {
+	doc, err := bcl.ParseFile(path, src)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	for _, d := range bcl.Validate(doc, &bcl.Options{Strict: true}) {
+		if d.Severity == "error" && (d.Code == bcl.CodeSyntaxDeclaration || d.Code == bcl.CodeInvalidExpression) {
+			return fmt.Errorf("%s: %s", path, bcl.FormatDiagnostics([]bcl.Diagnostic{d}))
+		}
+	}
+	return nil
 }

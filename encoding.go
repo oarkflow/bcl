@@ -441,7 +441,9 @@ func writeGoValue(b *bytes.Buffer, rv reflect.Value, indent int, name string) er
 			fmt.Fprintf(b, "%s}\n", pad(indent-1))
 		}
 	case reflect.Map:
-		if writeSpecialMapValue(b, rv, indent, name) {
+		if handled, err := writeSpecialMapValue(b, rv, indent, name); err != nil {
+			return err
+		} else if handled {
 			return nil
 		}
 		if name != "" {
@@ -449,7 +451,11 @@ func writeGoValue(b *bytes.Buffer, rv reflect.Value, indent int, name string) er
 			indent++
 		}
 		for _, k := range sortedReflectMapKeys(rv) {
-			if err := writeGoValue(b, rv.MapIndex(k), indent, formatBCLName(fmt.Sprint(k.Interface()))); err != nil {
+			key := fmt.Sprint(k.Interface())
+			if isOperatorName(key) {
+				return fmt.Errorf("bcl: cannot marshal map key %q: operator names are not valid BCL field names", key)
+			}
+			if err := writeGoValue(b, rv.MapIndex(k), indent, formatBCLName(key)); err != nil {
 				return err
 			}
 		}
@@ -640,7 +646,7 @@ func writeInlineValue(b *bytes.Buffer, rv reflect.Value, indent int) {
 		b.WriteString(pad(indent))
 		b.WriteByte('}')
 	case reflect.Map:
-		if writeSpecialMapValue(b, rv, indent, "") {
+		if handled, _ := writeSpecialMapValue(b, rv, indent, ""); handled {
 			return
 		}
 		b.WriteString("{\n")
@@ -681,17 +687,23 @@ func writeInlineList(b *bytes.Buffer, rv reflect.Value, indent int) {
 	b.WriteByte(']')
 }
 
-func writeSpecialMapValue(b *bytes.Buffer, rv reflect.Value, indent int, name string) bool {
+func writeSpecialMapValue(b *bytes.Buffer, rv reflect.Value, indent int, name string) (bool, error) {
 	m, ok := reflectMapToStringAny(rv)
 	if !ok {
-		return false
+		return false, nil
 	}
 	if _, ok := m["$call"]; !ok {
 		if _, ok := m["$ref"]; !ok {
 			if _, ok := m["$expr"]; !ok {
-				return false
+				return false, nil
 			}
 		}
+	}
+	// $expr/$ref/$call markers are emitted as raw BCL. Validate them so
+	// Marshal never silently produces output that does not re-parse
+	// (e.g. {"$expr": "!!!"} used to marshal to the literal text !!!).
+	if err := validateSpecialMapValue(m); err != nil {
+		return true, err
 	}
 	if name != "" {
 		fmt.Fprintf(b, "%s%s ", pad(indent), name)
@@ -700,7 +712,32 @@ func writeSpecialMapValue(b *bytes.Buffer, rv reflect.Value, indent int, name st
 	if name != "" {
 		b.WriteByte('\n')
 	}
-	return true
+	return true, nil
+}
+
+func validateSpecialMapValue(m map[string]any) error {
+	if call, ok := m["$call"]; ok {
+		name, isStr := call.(string)
+		if !isStr || !isBCLIdent(name) {
+			return fmt.Errorf("bcl: cannot marshal $call %v: not a function name", call)
+		}
+		return nil
+	}
+	for _, key := range []string{"$ref", "$expr"} {
+		v, ok := m[key]
+		if !ok {
+			continue
+		}
+		expr, isStr := v.(string)
+		if !isStr || strings.TrimSpace(expr) == "" {
+			return fmt.Errorf("bcl: cannot marshal %s %v: not an expression string", key, v)
+		}
+		if _, err := CompileExpression(expr); err != nil {
+			return fmt.Errorf("bcl: cannot marshal %s %q: %w", key, expr, err)
+		}
+		return nil
+	}
+	return nil
 }
 
 func writeSpecialAnyValue(b *bytes.Buffer, m map[string]any, indent int) {

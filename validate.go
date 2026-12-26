@@ -39,6 +39,9 @@ func Validate(doc *Document, opts *Options) []Diagnostic {
 	}
 	validateDeclaredTypes(v.schemas, v.aliases, v.paramDecls, v.typeDecls, &v.diags)
 	validateSchemas(doc.Items, v.schemas, v.aliases, &v.diags)
+	strict := (opts != nil && opts.Strict) || documentStrict(doc)
+	validateSchemaObjectAssignments(doc.Items, v.schemas, v.aliases, strict, &v.diags)
+	validateSwallowedStatements(doc.Items, strict, &v.diags)
 	validateReferences(v.blocks, v.refs, &v.diags)
 	validateCycles(v.blocks, v.refs, &v.diags)
 	validateWorkflowGraphs(doc.Items, &v.diags)
@@ -3584,4 +3587,194 @@ func blockHasList(b *Block, name string) bool {
 		}
 	}
 	return false
+}
+
+// validateSwallowedStatements flags statements the parser captured as raw
+// expression text ($expr assignments) or as operator-named assignments.
+// Both shapes mean source text was silently dropped or truncated instead
+// of becoming a declaration: a block whose type is a command keyword
+// (`map foo { ... }`, nested `field type { ... }`), top-level garbage
+// (`!!!`), or the tail of an expression assignment (`workers 4 * 2`
+// leaving a "*" assignment). None of these is ever a legitimate
+// declaration, so they are errors in every mode. Duplicate assignments
+// in one scope are errors under Strict (last-wins layering stays legal
+// in the default mode, matching strict decode).
+func validateSwallowedStatements(nodes []Node, strict bool, diags *[]Diagnostic) {
+	seen := map[string]Span{}
+	prevAssignment := false
+	for _, n := range nodes {
+		switch x := n.(type) {
+		case *Assignment:
+			mergeable := prevAssignment
+			prevAssignment = x.Name != "$expr" && !isOperatorName(x.Name)
+			if x.Name == "$expr" {
+				raw := ""
+				if e, ok := x.Value.(*Expr); ok {
+					raw = e.Raw
+				}
+				if isValidCompoundAssignStatement(raw) || isExpressionStatement(raw) {
+					// `score += 30` in a decision then-block is a
+					// legitimate statement the decision engine reads
+					// from the raw text, not a swallowed declaration.
+					continue
+				}
+				*diags = append(*diags, Diagnostic{
+					Severity: "error",
+					Code:     CodeSyntaxDeclaration,
+					Message:  fmt.Sprintf("statement was not parsed as a declaration and would be silently dropped: %q", truncateForDiagnostic(raw)),
+					Span:     x.Span,
+				})
+				continue
+			}
+			if isOperatorName(x.Name) {
+				if mergeable {
+					// Tail of an expression assignment (`workers 4 * 2`):
+					// the compiler merges it back and evaluates whole.
+					continue
+				}
+				*diags = append(*diags, Diagnostic{
+					Severity: "error",
+					Code:     CodeInvalidExpression,
+					Message:  fmt.Sprintf("operator %q where a field name was expected: the preceding expression assignment was truncated", x.Name),
+					Span:     x.Span,
+				})
+				continue
+			}
+			if strict && !repeatableAssignmentName(x.Name) {
+				if prev, dup := seen[x.Name]; dup && sameSourceFile(prev.File, x.Span.File) {
+					*diags = append(*diags, Diagnostic{
+						Severity: "error",
+						Code:     CodeDuplicateDeclaration,
+						Message:  fmt.Sprintf("duplicate assignment %q in the same scope", x.Name),
+						Span:     x.Span,
+					})
+				}
+				seen[x.Name] = x.Span
+			}
+			validateSwallowedValue(x.Value, strict, diags)
+		case *Block:
+			prevAssignment = false
+			validateSwallowedStatements(x.Body, strict, diags)
+		case *Spread:
+			prevAssignment = false
+			validateSwallowedStatements(x.Body, strict, diags)
+		}
+	}
+}
+
+func validateSwallowedValue(v Value, strict bool, diags *[]Diagnostic) {
+	switch x := v.(type) {
+	case *Object:
+		validateSwallowedStatements(x.Fields, strict, diags)
+	case *List:
+		for _, item := range x.Items {
+			validateSwallowedValue(item, strict, diags)
+		}
+	}
+}
+
+// repeatableAssignmentName names command assignments that legitimately
+// repeat in one scope as a collection idiom (a workflow step's actions,
+// emitted events). They are not silent overwrites; every other repeated
+// assignment in strict mode is.
+// isExpressionStatement reports whether raw is a standalone condition or
+// reference statement (`context.request.path starts_with "/admin"`,
+// `session.attrs.mfa == true`, `predicate.admin_mfa_request`) — the
+// shape predicate/condition blocks legitimately carry as raw text. It
+// must compile as an expression and must not be block-shaped; garbage
+// and swallowed blocks fail one of those checks.
+func isExpressionStatement(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.Contains(raw, "{") {
+		return false
+	}
+	_, err := CompileExpression(raw)
+	return err == nil
+}
+
+// isValidCompoundAssignStatement reports whether raw is `name <op>= <expr>`
+// with a compilable right-hand side.
+func isValidCompoundAssignStatement(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	i := 0
+	for i < len(raw) && (raw[i] == '_' || raw[i] == '.' ||
+		raw[i] >= 'a' && raw[i] <= 'z' || raw[i] >= 'A' && raw[i] <= 'Z' ||
+		raw[i] >= '0' && raw[i] <= '9') {
+		i++
+	}
+	if i == 0 {
+		return false
+	}
+	rest := strings.TrimSpace(raw[i:])
+	for _, op := range []string{"+=", "-=", "*=", "/=", "%="} {
+		if strings.HasPrefix(rest, op) {
+			rhs := strings.TrimSpace(rest[len(op):])
+			if rhs == "" {
+				return false
+			}
+			_, err := CompileExpression(rhs)
+			return err == nil
+		}
+	}
+	return false
+}
+
+func repeatableAssignmentName(name string) bool {
+	switch name {
+	case "action", "emit", "ref":
+		return true
+	}
+	return false
+}
+
+func isOperatorName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		switch r {
+		case '*', '+', '-', '/', '%', '=', '!', '<', '>', '&', '|', '^', '~', '?', ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func truncateForDiagnostic(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 80 {
+		return s[:80] + "..."
+	}
+	return s
+}
+
+// validateSchemaObjectAssignments applies schemas to unnamed blocks.
+// `server { workers "many" }` parses as an assignment of an object, not
+// a Block, so schema validation keyed on Block.Type never saw it and a
+// declared schema silently validated nothing. When the assignment name
+// matches a schema, validate the object body exactly like a named block.
+func validateSchemaObjectAssignments(nodes []Node, schemas map[string]*SchemaDecl, aliases map[string]string, strict bool, diags *[]Diagnostic) {
+	if len(schemas) == 0 {
+		return
+	}
+	for _, n := range nodes {
+		switch x := n.(type) {
+		case *Assignment:
+			if obj, ok := x.Value.(*Object); ok {
+				if schema := schemas[x.Name]; schema != nil {
+					synthetic := &Block{Type: x.Name, Body: obj.Fields, Span: x.Span}
+					validateBlockAgainstSchema(synthetic, schema, schemas, aliases, diags)
+					if strict {
+						validateUnknownSchemaFields([]Node{synthetic}, schemas, diags)
+					}
+				}
+				validateSchemaObjectAssignments(obj.Fields, schemas, aliases, strict, diags)
+			}
+		case *Block:
+			validateSchemaObjectAssignments(x.Body, schemas, aliases, strict, diags)
+		case *Spread:
+			validateSchemaObjectAssignments(x.Body, schemas, aliases, strict, diags)
+		}
+	}
 }

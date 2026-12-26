@@ -6,17 +6,6 @@ semantic versioning once a first tagged release is cut.
 
 ## [Unreleased]
 
-### Fixed
-
-- `env("X", "default") + "/path"` (and `context()`/`session()`) inside an
-  expression now resolves like the bare-assignment call, capability check
-  included. It previously fell through to the unknown-function `$call`
-  marker, whose args slice aliased the VM operand stack; the VM overwrote
-  that slot with the marker itself, making it cyclic, and stringifying it
-  recursed in `fmt` until the goroutine stack overflowed. Unknown-function
-  markers and host-function arguments are now copied off the VM stack, and
-  `+` rejects composite operands instead of formatting them.
-
 ### Added
 
 - Repository packaging: MIT license, contributing guide, ignore rules, and a
@@ -67,6 +56,32 @@ semantic versioning once a first tagged release is cut.
 
 ### Fixed
 
+- Block-vs-expression parsing: keyword-named blocks (`map basic { ... }`,
+  `field type { ... }`, `errors { ... }`, `import`/`type`/`not` block
+  forms) parse as real blocks instead of collapsing to raw `$expr`;
+  nested named blocks nest arbitrarily; operand-less garbage (`!!!`)
+  errors with position instead of compiling silently.
+- Expression assignments evaluate whole: `workers 4 * 2` is 8 (was
+  silently `workers: 4` plus a bogus `"*": 2` entry); parenthesized and
+  unary assignments (`x (4 + 2)`, `x !true`), arithmetic `let`/`const`/
+  param defaults, `**` and unary `+` in expressions; unknown variables
+  error under Strict instead of producing `"<nil>..."` strings; bare
+  statements evaluate or error under Strict instead of leaking `$expr`.
+- One-line schemas parse every field (`schema s { required a string
+  optional b int }` no longer swallows `b`).
+- Silent-swallow audit: statements captured as raw `$expr` text and
+  operator-named assignments left by truncated expressions are now
+  positioned errors in validation (so CLI `check`/`validate`/`lint`/`fmt`
+  and LSP diagnostics all fail on garbage instead of passing it);
+  duplicate assignments in one scope are errors in strict mode (the
+  repeatable `action`/`emit`/`ref` command idiom stays legal); a `schema`
+  validates unnamed object assignments (`server { ... }`) exactly like
+  named blocks instead of silently validating nothing; the formatter
+  refuses unbalanced brackets; `Canonicalize` refuses swallowed
+  statements instead of emitting invalid BCL; `Marshal` validates
+  `$expr`/`$ref`/`$call` markers and rejects operator map keys instead
+  of emitting output that does not re-parse; `bcl <command> --help`
+  exits 0.
 - Unknown schema types, named-schema refs and compositions no longer pass
   silently; numeric literals no longer corrupt (`1e10`, overflow, `1.2.3`);
   const cycles are diagnostics; `.env` is never read without `AllowEnv`;

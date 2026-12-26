@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -28,6 +27,12 @@ type EvalOptions struct {
 	// error instead of the legacy behavior of returning the sole argument
 	// unchanged (for arity 1) or a {"$call": name, "args": args} map.
 	StrictFunctions bool
+	// StrictVariables makes referencing a variable that is not present in
+	// Variables an error instead of silently evaluating to nil (which then
+	// string-concatenates into results like "<nil>1"). Dotted paths only
+	// require the head to be present; missing fields still yield nil so
+	// optional-field access keeps working.
+	StrictVariables bool
 	// AllowRandom gates uuid()/unique_id() and friends. When nil, randomness
 	// is allowed for backward compatibility unless StrictFunctions is set, in
 	// which case it is denied. Set it explicitly (true or false) to make the
@@ -41,15 +46,6 @@ type EvalOptions struct {
 	Variables map[string]any
 	Functions map[string]EvalFunction
 	Now       func() time.Time
-	// AllowEnv gates env()/env.*() calls inside expressions, matching the
-	// capability check Compile applies to a bare env() assignment. Env is
-	// the lookup used when AllowEnv is set; nil means os.LookupEnv.
-	AllowEnv bool
-	Env      func(string) (string, bool)
-	// Context and Session back context()/session() calls inside
-	// expressions, mirroring Compile's Options.Context/Session.
-	Context map[string]any
-	Session map[string]any
 }
 
 type EvalFunction func(args []any, opts *EvalOptions) (any, error)
@@ -332,7 +328,7 @@ func (p *ExpressionProgram) Eval(vars map[string]any, opts *EvalOptions) (any, e
 		return nil, fmt.Errorf("expression nesting depth %d exceeds limit %d", p.depth, opts.MaxDepth)
 	}
 	if p.scalar {
-		return p.evalVMScalar(vars, opts.maxSteps())
+		return p.evalVMScalarOpts(vars, opts)
 	}
 	return p.evalVM(vars, opts)
 }
@@ -354,11 +350,13 @@ func isScalarProgram(code []exprInstr) bool {
 // evalVMScalar runs scalar programs on a fixed stack array with no slice
 // header, so the stack itself does not escape to the heap.
 func (p *ExpressionProgram) evalVMScalar(vars map[string]any, maxSteps int) (any, error) {
+	return p.evalVMScalarOpts(vars, &EvalOptions{MaxSteps: maxSteps})
+}
+
+func (p *ExpressionProgram) evalVMScalarOpts(vars map[string]any, opts *EvalOptions) (any, error) {
 	var stack [8]any
 	sp := 0
-	if maxSteps <= 0 {
-		maxSteps = defaultMaxExprSteps
-	}
+	maxSteps := opts.maxSteps()
 	steps := 0
 	for pc := 0; pc < len(p.Instr); pc++ {
 		steps++
@@ -371,6 +369,11 @@ func (p *ExpressionProgram) evalVMScalar(vars map[string]any, maxSteps int) (any
 			stack[sp] = in.value
 			sp++
 		case exprPushRef:
+			if opts != nil && opts.StrictVariables && len(in.parts) > 0 {
+				if _, ok := lookupPartPresence(vars, in.parts[0]); !ok {
+					return nil, fmt.Errorf("unknown variable %q", in.parts[0])
+				}
+			}
 			stack[sp] = lookupParts(vars, in.parts)
 			sp++
 		case exprBinary:
@@ -392,6 +395,10 @@ func (p *ExpressionProgram) evalVMScalar(vars map[string]any, maxSteps int) (any
 		case exprUnary:
 			if in.text == "not" {
 				stack[sp-1] = !truthy(stack[sp-1])
+			} else if in.text == "pos" {
+				if _, ok := num(stack[sp-1]); !ok {
+					return nil, fmt.Errorf("unary + requires numeric value")
+				}
 			} else {
 				f, ok := num(stack[sp-1])
 				if !ok {
@@ -464,7 +471,7 @@ func (p *ExpressionProgram) evalBool(vars map[string]any, opts *EvalOptions) (bo
 		if opts != nil && opts.MaxDepth > 0 && p.depth > opts.MaxDepth {
 			return false, fmt.Errorf("expression nesting depth %d exceeds limit %d", p.depth, opts.MaxDepth)
 		}
-		v, err := p.evalVMScalar(vars, opts.maxSteps())
+		v, err := p.evalVMScalarOpts(vars, opts)
 		if err != nil {
 			return false, err
 		}
@@ -505,6 +512,11 @@ func (p *ExpressionProgram) evalVM(vars map[string]any, opts *EvalOptions) (any,
 			stack[sp] = in.value
 			sp++
 		case exprPushRef:
+			if opts != nil && opts.StrictVariables && len(in.parts) > 0 {
+				if _, ok := lookupPartPresence(vars, in.parts[0]); !ok {
+					return nil, fmt.Errorf("unknown variable %q", in.parts[0])
+				}
+			}
 			stack[sp] = lookupParts(vars, in.parts)
 			sp++
 		case exprMakeList:
@@ -546,6 +558,10 @@ func (p *ExpressionProgram) evalVM(vars map[string]any, opts *EvalOptions) (any,
 			top := stack[sp-1]
 			if in.text == "not" {
 				stack[sp-1] = !truthy(top)
+			} else if in.text == "pos" {
+				if _, ok := num(top); !ok {
+					return nil, fmt.Errorf("unary + requires numeric value")
+				}
 			} else {
 				f, ok := num(top)
 				if !ok {
@@ -1319,6 +1335,12 @@ func (c *vmCompiler) prefix() error {
 				return err
 			}
 			c.emit(exprInstr{op: exprUnary, text: "neg"})
+			return nil
+		case "+":
+			if err := c.parseExpr(8); err != nil {
+				return err
+			}
+			c.emit(exprInstr{op: exprUnary, text: "pos"})
 			return nil
 		}
 		return vmFallbackf("unexpected token %q", t.text)
@@ -2538,6 +2560,18 @@ func (e *exprParser) prefix() (any, error) {
 				return nil, fmt.Errorf("unary - requires numeric value")
 			}
 			return -f, nil
+		case "+":
+			v, err := e.parseExpr(8)
+			if err != nil {
+				return nil, err
+			}
+			if e.inactive() {
+				return nil, nil
+			}
+			if _, ok := num(v); !ok {
+				return nil, fmt.Errorf("unary + requires numeric value")
+			}
+			return v, nil
 		}
 		return nil, fmt.Errorf("unexpected expression token %q", t.text)
 	case tokLParen:
@@ -2651,7 +2685,7 @@ func (e *exprParser) prefix() (any, error) {
 			}
 			return nil, nil
 		}
-		return e.lookupRef(t), nil
+		return e.lookupRef(t)
 	default:
 		return nil, fmt.Errorf("unexpected expression token %q", t.text)
 	}
@@ -3085,6 +3119,8 @@ func infixPrecedence(op string) (int, bool) {
 		return 5, true
 	case "*", "/", "%":
 		return 6, true
+	case "**":
+		return 7, true
 	default:
 		return 0, false
 	}
@@ -3121,12 +3157,6 @@ var builtinCallNames = map[string]bool{
 	"in": true, "not_in": true,
 	"filter": true, "map": true, "sort_by": true, "find": true,
 	"any": true, "all": true, "count": true, "reduce": true,
-	"env": true, "env.string": true, "env.required": true, "env.int": true,
-	"env.bool": true, "env.float": true, "env.duration": true, "env.bytes": true, "env.list": true,
-	"context": true, "context.string": true, "context.required": true, "context.int": true,
-	"context.bool": true, "context.float": true, "context.duration": true, "context.bytes": true, "context.list": true,
-	"session": true, "session.string": true, "session.required": true, "session.int": true,
-	"session.bool": true, "session.float": true, "session.duration": true, "session.bytes": true, "session.list": true,
 }
 
 // isKnownFunctionName reports whether name is callable without error: either
@@ -3143,28 +3173,9 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 	if opts == nil {
 		opts = defaultEvalOptions()
 	}
-	// env()/context()/session() inside an expression (env("X") + "/path")
-	// resolve exactly like the bare-assignment call Compile handles,
-	// capability check included, instead of falling through to the
-	// unknown-function $call marker.
-	switch name {
-	case "env", "env.string", "env.required", "env.int", "env.bool", "env.float", "env.duration", "env.bytes", "env.list":
-		return evalEnvCall(name, args, opts)
-	case "context", "context.string", "context.required", "context.int", "context.bool", "context.float", "context.duration", "context.bytes", "context.list":
-		return evalScopeCall("context", name, args, opts.Context)
-	case "session", "session.string", "session.required", "session.int", "session.bool", "session.float", "session.duration", "session.bytes", "session.list":
-		return evalScopeCall("session", name, args, opts.Session)
-	}
 	if opts.Functions != nil {
 		if fn := opts.Functions[name]; fn != nil {
-			// The VM passes a slice of its operand stack, which it
-			// overwrites with the call result; a host function that
-			// retains args must not observe that mutation (it made
-			// the retained slice cyclic). Builtins below never
-			// retain args, so they keep the zero-copy path.
-			copied := make([]any, len(args))
-			copy(copied, args)
-			return fn(copied, opts)
+			return fn(args, opts)
 		}
 	}
 	switch name {
@@ -3979,129 +3990,7 @@ func evalCall(name string, args []any, opts *EvalOptions) (any, error) {
 		if len(args) == 1 {
 			return args[0], nil
 		}
-		// Copy: args may alias the VM operand stack, whose first slot
-		// is overwritten with this very map, making it self-referential
-		// (any later fmt/JSON walk then recurses until stack overflow).
-		copied := make([]any, len(args))
-		copy(copied, args)
-		return map[string]any{"$call": name, "args": copied}, nil
-	}
-}
-
-// evalEnvCall mirrors compiler.envCall for env() used inside an expression.
-func evalEnvCall(name string, args []any, opts *EvalOptions) (any, error) {
-	if !opts.AllowEnv {
-		return nil, fmt.Errorf("env function requires AllowEnv capability")
-	}
-	if len(args) == 0 {
-		return nil, fmt.Errorf("env call requires a key")
-	}
-	key, _ := args[0].(string)
-	lookupEnv := opts.Env
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-	val, ok := lookupEnv(key)
-	if !ok {
-		if name == "env.required" {
-			return nil, fmt.Errorf("required env %q is not set", key)
-		}
-		if len(args) > 1 {
-			return args[1], nil
-		}
-		return "", nil
-	}
-	switch name {
-	case "env.int":
-		if i, err := convert.ToInt64(val); err == nil {
-			return i, nil
-		}
-		return int64(0), nil
-	case "env.bool":
-		if b, err := convert.ToBool(val); err == nil {
-			return b, nil
-		}
-		return false, nil
-	case "env.float":
-		if f, err := convert.ToFloat64(val); err == nil {
-			return f, nil
-		}
-		return float64(0), nil
-	case "env.list":
-		sep := ","
-		if len(args) > 1 {
-			if s, ok := args[1].(string); ok {
-				sep = s
-			}
-		}
-		return strings.Split(val, sep), nil
-	case "env.duration":
-		return map[string]any{"$duration": val}, nil
-	case "env.bytes":
-		return map[string]any{"$bytes": val}, nil
-	default:
-		return val, nil
-	}
-}
-
-// evalScopeCall mirrors compiler.scopeCall for context()/session() used
-// inside an expression.
-func evalScopeCall(scopeName, name string, args []any, scope map[string]any) (any, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("%s call requires a key", scopeName)
-	}
-	key, _ := args[0].(string)
-	val := lookup(scope, key)
-	if val == nil {
-		if name == scopeName+".required" {
-			return nil, fmt.Errorf("required %s %q is not set", scopeName, key)
-		}
-		if len(args) > 1 {
-			return args[1], nil
-		}
-		return nil, nil
-	}
-	switch name {
-	case scopeName + ".int":
-		if i, ok := numericInt(val); ok {
-			return i, nil
-		}
-		return int64(0), nil
-	case scopeName + ".bool":
-		if b, ok := val.(bool); ok {
-			return b, nil
-		}
-		s := strings.ToLower(sprintValue(val))
-		return s == "true" || s == "1" || s == "yes", nil
-	case scopeName + ".float":
-		if f, ok := numericFloat(val); ok {
-			return f, nil
-		}
-		return float64(0), nil
-	case scopeName + ".list":
-		switch xs := val.(type) {
-		case []any:
-			return xs, nil
-		case []string:
-			out := make([]any, 0, len(xs))
-			for _, item := range xs {
-				out = append(out, item)
-			}
-			return out, nil
-		}
-		sep := ","
-		if len(args) > 1 {
-			if s, ok := args[1].(string); ok {
-				sep = s
-			}
-		}
-		return strings.Split(sprintValue(val), sep), nil
-	case scopeName + ".duration":
-		return map[string]any{"$duration": sprintValue(val)}, nil
-	case scopeName + ".bytes":
-		return map[string]any{"$bytes": sprintValue(val)}, nil
-	default:
-		return val, nil
+		return map[string]any{"$call": name, "args": args}, nil
 	}
 }
 
@@ -4261,17 +4150,6 @@ func evalLambdaBuiltin(name string, args []any) (any, error) {
 	return nil, fmt.Errorf("unknown function %q", name)
 }
 
-func isCompositeValue(v any) bool {
-	if v == nil {
-		return false
-	}
-	switch reflect.TypeOf(v).Kind() {
-	case reflect.Map, reflect.Slice, reflect.Array:
-		return true
-	}
-	return false
-}
-
 func evalOp(op string, a, b any) (any, error) {
 	op = strings.ToLower(strings.TrimSpace(op))
 	op = strings.ReplaceAll(op, " ", "_")
@@ -4298,12 +4176,6 @@ func evalOp(op string, a, b any) (any, error) {
 				return af + bf, nil
 			}
 		}
-		// Never fmt.Sprint a composite: a cyclic map/slice (which a
-		// host function or a $call marker can legitimately hold) would
-		// recurse until the goroutine stack overflows, unrecoverably.
-		if isCompositeValue(a) || isCompositeValue(b) {
-			return nil, fmt.Errorf("+ requires numeric or scalar values, got %T and %T", a, b)
-		}
 		return fmt.Sprint(a) + fmt.Sprint(b), nil
 	case "-":
 		af, aok := num(a)
@@ -4319,6 +4191,13 @@ func evalOp(op string, a, b any) (any, error) {
 			return nil, fmt.Errorf("* requires numeric values")
 		}
 		return af * bf, nil
+	case "**":
+		af, aok := num(a)
+		bf, bok := num(b)
+		if !aok || !bok {
+			return nil, fmt.Errorf("** requires numeric values")
+		}
+		return math.Pow(af, bf), nil
 	case "/":
 		af, aok := num(a)
 		bf, bok := num(b)
@@ -6750,13 +6629,18 @@ func (e *exprParser) collectRef(first token) string {
 	return b.String()
 }
 
-func (e *exprParser) lookupRef(first token) any {
+func (e *exprParser) lookupRef(first token) (any, error) {
+	if e.opts != nil && e.opts.StrictVariables {
+		if _, ok := lookupPartPresence(e.vars, first.text); !ok {
+			return nil, fmt.Errorf("unknown variable %q", first.text)
+		}
+	}
 	cur := lookupPart(e.vars, first.text)
 	for e.peek().kind == tokDot && e.peekN(1).kind == tokIdent {
 		e.next()
 		cur = lookupPart(cur, e.next().text)
 	}
-	return cur
+	return cur, nil
 }
 
 func (e *exprParser) isTimeNow(first token) bool {

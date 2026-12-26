@@ -8,7 +8,10 @@ bcl help
 
 Exit status: `0` success, `1` the command ran and failed (validation errors,
 failed tests/gates, formatting differences under `--check`), `2` usage error.
-A decision that evaluates to `deny` is a success.
+A decision that evaluates to `deny` is a success. `bcl <command> --help`
+prints usage and exits `0` without side effects. `check`, `validate`,
+`lint` and `fmt` all fail (exit `1`) on source whose statements would be
+silently dropped or truncated — garbage is never a green gate.
 
 ## Capability flags
 

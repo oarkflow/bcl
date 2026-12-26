@@ -71,6 +71,9 @@ func FormatLines(src []byte, opts FormatOptions) ([]FormattedLine, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkFormatBalance(toks); err != nil {
+		return nil, err
+	}
 	unit := opts.indentUnit()
 	lines := make([]FormattedLine, 0, len(toks)/3+8)
 	var stack []int
@@ -468,4 +471,48 @@ func LineEnding(src []byte) string {
 		return "\r\n"
 	}
 	return "\n"
+}
+
+// checkFormatBalance refuses to format a document whose brackets do not
+// balance. Formatting such a file "successfully" (and fmt --check passing
+// it) hid a syntax error behind a green CI gate; the parser rejects the
+// same input with BCL0001.
+func checkFormatBalance(toks []fmtTok) error {
+	type opener struct {
+		text string
+		line int
+	}
+	var stack []opener
+	for _, t := range toks {
+		switch {
+		case isFmtOpener(t):
+			stack = append(stack, opener{t.text, t.line})
+		case isFmtCloser(t):
+			if len(stack) == 0 {
+				return fmt.Errorf("bcl: format: unexpected %q at line %d: no matching opener", t.text, t.line)
+			}
+			top := stack[len(stack)-1]
+			if !fmtBracketPair(top.text, t.text) {
+				return fmt.Errorf("bcl: format: %q at line %d does not close %q opened at line %d", t.text, t.line, top.text, top.line)
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if len(stack) > 0 {
+		top := stack[len(stack)-1]
+		return fmt.Errorf("bcl: format: unexpected end of file: %q opened at line %d is never closed", top.text, top.line)
+	}
+	return nil
+}
+
+func fmtBracketPair(open, close string) bool {
+	switch open {
+	case "{":
+		return close == "}"
+	case "[":
+		return close == "]"
+	case "(":
+		return close == ")"
+	}
+	return false
 }

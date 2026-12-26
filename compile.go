@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -117,7 +118,7 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	c.outValue.Body = make(map[string]any, topCap)
 	c.outValue.Blocks = make([]map[string]any, 0, topCap)
 	c.out = &c.outValue
-	c.evalOpts = EvalOptions{AllowEncoding: opts.AllowEncoding, AllowHash: opts.AllowHash, AllowTime: opts.AllowTime, Functions: opts.EvalFunctions, Now: opts.Now, AllowEnv: opts.AllowEnv, Env: opts.Env, Context: opts.Context, Session: opts.Session}
+	c.evalOpts = EvalOptions{AllowEncoding: opts.AllowEncoding, AllowHash: opts.AllowHash, AllowTime: opts.AllowTime, Functions: opts.EvalFunctions, Now: opts.Now}
 	c.scopes = c.scopeBuf[:0]
 	c.litArena = c.litBuf[:0]
 	c.constList = c.constBuf[:0]
@@ -127,6 +128,10 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	c.edition = documentEdition(doc)
 	if c.edition >= 2 {
 		c.evalOpts.StrictFunctions = true
+		c.evalOpts.StrictVariables = true
+	}
+	if opts.Strict {
+		c.evalOpts.StrictVariables = true
 	}
 	c.loadEnvFiles(doc.Span, nil)
 	items := doc.Items
@@ -173,6 +178,7 @@ func Compile(doc *Document, opts *Options) (*Normalized, error) {
 	var validationDiags []Diagnostic
 	if !opts.SkipValidation {
 		validationDiags = Validate(validationDoc, opts)
+		validationDiags = c.dropResolvedDiagnostics(validationDiags)
 	}
 	var compilerDiags ErrorList
 	if len(c.errs) > 0 {
@@ -218,6 +224,70 @@ func dedupeDiagnostics(diags []Diagnostic) []Diagnostic {
 		}
 		seen[key] = true
 		out = append(out, d)
+	}
+	return out
+}
+
+// dropResolvedDiagnostics removes validator findings the compiler already
+// resolved or reported itself: operator continuations that merged into
+// the preceding assignment, and duplicate same-span expression errors
+// where the compiler's diagnostic (code + position) already covers it.
+func (c *compiler) dropResolvedDiagnostics(diags []Diagnostic) []Diagnostic {
+	if len(diags) == 0 {
+		return diags
+	}
+	out := diags[:0]
+	for _, d := range diags {
+		// Command statements (include/map/field) are intentionally
+		// preserved as $expr markers for the host phase; the validator's
+		// generic dropped-statement finding does not apply to them.
+		if strings.Contains(d.Message, "would be silently dropped") {
+			if i := strings.Index(d.Message, "\""); i >= 0 {
+				raw := strings.TrimSuffix(d.Message[i+1:], "\"")
+				if isCommandStatement(leadingIdentifier(raw)) && !commandBlockMisparse(raw) {
+					continue
+				}
+				if isCompoundAssignStmt(raw) {
+					continue
+				}
+			}
+			for _, sp := range c.hostStmtSpans {
+				if sp.Start == d.Span.Start {
+					goto nextDiag
+				}
+			}
+			covered := false
+			for _, sp := range c.evaluatedExprSpans {
+				if sp.Start == d.Span.Start {
+					covered = true
+					break
+				}
+			}
+			// The compiler already reported this span with code+position.
+			for _, cd := range c.errs {
+				if cd.Span.Start == d.Span.Start && cd.Severity == "error" {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+		}
+		if strings.Contains(d.Message, "where a field name was expected") {
+			resolved := false
+			for _, sp := range c.mergedOperatorSpans {
+				if sp.Start == d.Span.Start {
+					resolved = true
+					break
+				}
+			}
+			if resolved {
+				continue
+			}
+		}
+		out = append(out, d)
+	nextDiag:
 	}
 	return out
 }
@@ -275,6 +345,19 @@ type compiler struct {
 	scopes  []compileScope
 	fnDepth int
 	edition int
+	// mergedOperatorSpans records operator-continuation assignments the
+	// compiler successfully merged into the preceding assignment, so the
+	// AST-level validator's truncated-expression diagnostic for the same
+	// span can be dropped: it was resolved, not truncated.
+	mergedOperatorSpans []Span
+	// evaluatedExprSpans records bare expression statements the compiler
+	// evaluated into Normalized output, so the validator's dropped-
+	// statement finding for the same span can be dropped.
+	evaluatedExprSpans []Span
+	// hostStmtDepth > 0 inside when/then blocks, where bare condition and
+	// compound-assignment statements are host-phase $expr by design.
+	hostStmtDepth int
+	hostStmtSpans []Span
 }
 
 type constEntry struct {
@@ -942,21 +1025,33 @@ func (c *compiler) collect(nodes []Node) {
 	}
 }
 
+// emit writes top-level nodes into the normalized document. Block
+// placement semantics (docs/language.md: a block is `type { ... }` or
+// `type "id" { ... }`): an unnamed singleton config object lands in Body
+// under its type name (`server { ... }` -> Body["server"]); named/
+// labelled blocks (`errors main { ... }`) and block-shaped unnamed
+// constructs the parser produces as Block nodes (errors, session,
+// context, all/any/not/none, ...) are collection entries in Blocks with
+// type (+ id when labelled). The parser decides Block vs assignment-
+// object; the compiler preserves that distinction exactly.
 func (c *compiler) emit(nodes []Node, body map[string]any) {
 	c.pushScope(nodes)
 	defer c.popScope()
+	var prev prevAssign
 	for _, n := range nodes {
 		switch x := n.(type) {
 		case *LetDecl:
 			c.bindLet(x)
+			prev.ok = false
 		case *FnDecl:
 			// Hoisted by pushScope; not emitted into the body.
 		case *Assignment:
 			if x.Name == "env_file" || x.Name == "env_files" {
 				continue
 			}
-			setNormalized(body, x.Name, c.assignmentValue(x))
+			c.applyAssignment(body, x, &prev)
 		case *Block:
+			prev.ok = false
 			switch x.Type {
 			case "set", "bcl", "schema", "predicate", "test":
 				continue
@@ -966,6 +1061,7 @@ func (c *compiler) emit(nodes []Node, body map[string]any) {
 				c.out.Blocks = append(c.out.Blocks, c.block(x))
 			}
 		case *Spread:
+			prev.ok = false
 			if merged := c.spreadBody("", x); merged != nil {
 				mergeMap(body, merged)
 			}
@@ -1012,15 +1108,22 @@ func (c *compiler) block(b *Block) map[string]any {
 	body := make(map[string]any, len(b.Body))
 	c.pushScope(b.Body)
 	defer c.popScope()
+	if b.Type == "when" || b.Type == "then" {
+		c.hostStmtDepth++
+		defer func() { c.hostStmtDepth-- }()
+	}
+	var prev prevAssign
 	for _, n := range b.Body {
 		switch x := n.(type) {
 		case *LetDecl:
 			c.bindLet(x)
+			prev.ok = false
 		case *FnDecl:
 		case *Assignment:
-			setNormalized(body, x.Name, c.assignmentValue(x))
+			c.applyAssignment(body, x, &prev)
 			applyMergeAnnotations(body, x.Name, x.Annotations)
 		case *Block:
+			prev.ok = false
 			key := c.blockCollectionKey(b.Type, x.Type)
 			applyMergeAnnotations(body, x.Type, x.Annotations)
 			body[key] = appendBlock(body[key], c.block(x))
@@ -1107,14 +1210,17 @@ func (c *compiler) nodesToBody(nodes []Node, currentType string) map[string]any 
 	body := make(map[string]any, len(nodes))
 	c.pushScope(nodes)
 	defer c.popScope()
+	var prev prevAssign
 	for _, n := range nodes {
 		switch x := n.(type) {
 		case *LetDecl:
 			c.bindLet(x)
+			prev.ok = false
 		case *FnDecl:
 		case *Assignment:
-			setNormalized(body, x.Name, c.assignmentValue(x))
+			c.applyAssignment(body, x, &prev)
 		case *Block:
+			prev.ok = false
 			key := c.blockCollectionKey(currentType, x.Type)
 			body[key] = appendBlock(body[key], c.block(x))
 		case *Spread:
@@ -1242,10 +1348,232 @@ func (c *compiler) value(v Value) any {
 func (c *compiler) assignmentValue(a *Assignment) any {
 	if a.Name == "$expr" {
 		if expr, ok := a.Value.(*Expr); ok {
-			return map[string]any{"$expr": boxedString(expr.Raw)}
+			return c.exprStatementValue(expr)
 		}
 	}
 	return c.valueWithRedact(a.Value, a.Sensitive)
+}
+
+// exprStatementValue handles a bare statement the parser captured as an
+// $expr assignment. Command statements (include/map/field) are a host-phase
+// feature and keep their marker. Anything else must be a legitimate
+// expression: it is evaluated and replaced by its result. An expression
+// that does not evaluate (garbage, unknown variable/function, a nested
+// block mis-captured as text) is an error in strict mode and a warning
+// otherwise — never a silent $expr leak into Normalized output.
+func (c *compiler) exprStatementValue(expr *Expr) any {
+	raw := strings.TrimSpace(expr.Raw)
+	if isCommandStatement(leadingIdentifier(raw)) && !commandBlockMisparse(raw) {
+		return map[string]any{"$expr": boxedString(expr.Raw)}
+	}
+	if c.hostStmtDepth > 0 || isCompoundAssignStmt(raw) {
+		c.hostStmtSpans = append(c.hostStmtSpans, expr.Span)
+		return map[string]any{"$expr": boxedString(expr.Raw)}
+	}
+	c.evalOpts.Variables = c.evalVars()
+	c.evalOpts.Functions = c.mergedFunctions()
+	v, err := EvalExpr(raw, &c.evalOpts)
+	if err == nil {
+		c.evaluatedExprSpans = append(c.evaluatedExprSpans, expr.Span)
+		return v
+	}
+	severity := "warning"
+	if c.opts.Strict || c.edition >= 2 {
+		severity = "error"
+	}
+	c.errs = append(c.errs, Diagnostic{
+		Severity: severity,
+		Code:     CodeInvalidExpression,
+		Message:  fmt.Sprintf("invalid expression statement %q: %v", raw, err),
+		Span:     expr.Span,
+	})
+	return map[string]any{"$expr": boxedString(expr.Raw)}
+}
+
+// isCompoundAssignStmt reports whether raw is a compound assignment
+// statement (`score += x * 2`), a host-phase decision effect.
+func isCompoundAssignStmt(raw string) bool {
+	i := 0
+	for i < len(raw) && (raw[i] == '_' || raw[i] == '.' ||
+		raw[i] >= 'a' && raw[i] <= 'z' || raw[i] >= 'A' && raw[i] <= 'Z' ||
+		raw[i] >= '0' && raw[i] <= '9') {
+		i++
+	}
+	if i == 0 {
+		return false
+	}
+	rest := strings.TrimSpace(raw[i:])
+	for _, op := range []string{"+=", "-=", "*=", "/=", "%="} {
+		if strings.HasPrefix(rest, op) && strings.TrimSpace(rest[len(op):]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// commandBlockMisparse reports whether a command statement carries a brace
+// block that is really a nested block the parser could not place (e.g.
+// `field type { wire "u8" }` inside a named block). `include { ... }` is a
+// documented nested-include form and stays a command.
+func commandBlockMisparse(raw string) bool {
+	if leadingIdentifier(raw) == "include" {
+		return false
+	}
+	return strings.Contains(raw, "{")
+}
+
+// prevAssign tracks the previous assignment in a body so an operator
+// continuation the parser split off (`workers 4 * 2` parses as workers=4
+// plus an assignment named "*") can be merged back into the expression it
+// belongs to instead of inventing an operator key in the output.
+type prevAssign struct {
+	name  string
+	value any
+	ok    bool
+}
+
+func isOperatorAssign(name string) bool {
+	switch name {
+	case "*", "**", "+", "-", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||":
+		return true
+	}
+	return false
+}
+
+// applyAssignment emits one assignment into body, merging operator
+// continuations into the previous assignment's value.
+func (c *compiler) applyAssignment(body map[string]any, a *Assignment, prev *prevAssign) {
+	if isOperatorAssign(a.Name) {
+		if prev == nil || !prev.ok {
+			c.errs = append(c.errs, Diagnostic{
+				Severity: "error",
+				Code:     CodeInvalidExpression,
+				Message:  fmt.Sprintf("operator %q has no left operand", a.Name),
+				Span:     a.Span,
+			})
+			return
+		}
+		rhs := c.assignmentValue(a)
+		merged, err := mergeBinary(a.Name, prev.value, rhs)
+		if err != nil {
+			c.errs = append(c.errs, Diagnostic{
+				Severity: "error",
+				Code:     CodeInvalidExpression,
+				Message:  err.Error(),
+				Span:     a.Span,
+			})
+			return
+		}
+		setNormalizedOverwrite(body, prev.name, merged)
+		prev.value = merged
+		c.mergedOperatorSpans = append(c.mergedOperatorSpans, a.Span)
+		return
+	}
+	v := c.assignmentValue(a)
+	setNormalized(body, a.Name, v)
+	if prev != nil {
+		if a.Name == "$expr" {
+			prev.ok = false
+		} else {
+			*prev = prevAssign{name: a.Name, value: v, ok: true}
+		}
+	}
+}
+
+// mergeBinary applies a binary operator to two evaluated values, with the
+// same numeric semantics as expression evaluation. Integral arithmetic
+// stays integral so `workers 4 * 2` yields 8, not 8.0.
+func mergeBinary(op string, a, b any) (any, error) {
+	switch op {
+	case "&&":
+		return truthy(a) && truthy(b), nil
+	case "||":
+		return truthy(a) || truthy(b), nil
+	case "==":
+		return equalLoose(a, b), nil
+	case "!=":
+		return !equalLoose(a, b), nil
+	case "<", ">", "<=", ">=":
+		cmp, ok := compare(a, b)
+		if !ok {
+			return nil, fmt.Errorf("operator %s requires comparable values, got %T and %T", op, a, b)
+		}
+		switch op {
+		case "<":
+			return cmp < 0, nil
+		case ">":
+			return cmp > 0, nil
+		case "<=":
+			return cmp <= 0, nil
+		default:
+			return cmp >= 0, nil
+		}
+	}
+	af, aok := num(a)
+	bf, bok := num(b)
+	if !aok || !bok {
+		return nil, fmt.Errorf("operator %s requires numeric values, got %T and %T", op, a, b)
+	}
+	ai, aInt := asInt64(a)
+	bi, bInt := asInt64(b)
+	if aInt && bInt {
+		switch op {
+		case "+":
+			return ai + bi, nil
+		case "-":
+			return ai - bi, nil
+		case "*":
+			return ai * bi, nil
+		case "%":
+			if bi == 0 {
+				return nil, fmt.Errorf("modulo by zero")
+			}
+			return ai % bi, nil
+		case "**":
+			if bi >= 0 {
+				r := int64(1)
+				for i := int64(0); i < bi; i++ {
+					r *= ai
+				}
+				return r, nil
+			}
+		}
+	}
+	switch op {
+	case "+":
+		return af + bf, nil
+	case "-":
+		return af - bf, nil
+	case "*":
+		return af * bf, nil
+	case "/":
+		if bf == 0 {
+			return nil, fmt.Errorf("division by zero")
+		}
+		return af / bf, nil
+	case "%":
+		if bf == 0 {
+			return nil, fmt.Errorf("modulo by zero")
+		}
+		return math.Mod(af, bf), nil
+	case "**":
+		return math.Pow(af, bf), nil
+	}
+	return nil, fmt.Errorf("unsupported operator %q", op)
+}
+
+func asInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case float64:
+		if x == math.Trunc(x) && !math.IsInf(x, 0) {
+			return int64(x), true
+		}
+	}
+	return 0, false
 }
 
 func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
@@ -1316,21 +1644,34 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 		m := make(map[string]any, len(x.Fields))
 		c.pushScope(x.Fields)
 		defer c.popScope()
+		var prev prevAssign
+		var lastAssign *Assignment
 		for _, n := range x.Fields {
+			// Finalize the previous assignment for operator-continuation
+			// merging; the fast paths below `continue` past any inline
+			// tracker update, so read the emitted value back here.
+			if lastAssign != nil {
+				if v := lookupParts(m, strings.Split(lastAssign.Name, ".")); v != nil {
+					prev = prevAssign{name: lastAssign.Name, value: v, ok: true}
+				} else {
+					prev.ok = false
+				}
+				lastAssign = nil
+			}
 			switch y := n.(type) {
 			case *LetDecl:
 				c.bindLet(y)
+				prev.ok = false
 			case *FnDecl:
 			case *Assignment:
+				if isOperatorAssign(y.Name) || y.Name == "$expr" {
+					c.applyAssignment(m, y, &prev)
+					continue
+				}
+				lastAssign = y
 				// Fast-path common literal/reference assignments inline to avoid
 				// the extra function call and reduce allocations.
 				if strings.IndexByte(y.Name, '.') < 0 {
-					if y.Name == "$expr" {
-						if expr, ok := y.Value.(*Expr); ok {
-							m[y.Name] = map[string]any{"$expr": boxedString(expr.Raw)}
-							continue
-						}
-					}
 					switch v := y.Value.(type) {
 					case *Literal:
 						if v.Type == "identifier" {
@@ -1399,8 +1740,10 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 					setNormalized(m, y.Name, c.assignmentValue(y))
 				}
 			case *Block:
+				prev.ok = false
 				m[y.Type] = appendBlock(m[y.Type], c.block(y))
 			case *Spread:
+				prev.ok = false
 				if merged := c.spreadBody("", y); merged != nil {
 					mergeMap(m, merged)
 				}
@@ -1412,7 +1755,7 @@ func (c *compiler) valueWithRedact(v Value, sensitive bool) any {
 		c.evalOpts.Functions = c.mergedFunctions()
 		v, err := EvalExpr(x.Raw, &c.evalOpts)
 		if err != nil {
-			c.errs = append(c.errs, Diagnostic{Severity: "error", Message: err.Error(), Span: x.Span})
+			c.errs = append(c.errs, Diagnostic{Severity: "error", Code: CodeInvalidExpression, Message: err.Error(), Span: x.Span})
 			return map[string]any{"$expr": x.Raw}
 		}
 		return v
@@ -2874,6 +3217,28 @@ func cloneAny(v any) any {
 		return out
 	default:
 		return v
+	}
+}
+
+// setNormalizedOverwrite replaces the value at key (dotted paths traverse
+// nested maps), unlike setNormalized which accumulates duplicates into a
+// list. Operator-continuation merging uses it: the merged expression
+// replaces the left operand's value, it is not a second assignment.
+func setNormalizedOverwrite(dst map[string]any, key string, value any) {
+	for {
+		dot := strings.IndexByte(key, '.')
+		if dot < 0 {
+			dst[key] = value
+			return
+		}
+		part := key[:dot]
+		next, _ := dst[part].(map[string]any)
+		if next == nil {
+			next = map[string]any{}
+			dst[part] = next
+		}
+		dst = next
+		key = key[dot+1:]
 	}
 }
 

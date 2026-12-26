@@ -89,6 +89,8 @@ var diagnosticRules = []diagnosticRule{
 	{CodePolicyRefused, "List the directory in Options.AllowedDatasetRoots if the document should read it.", []string{"is outside"}},
 
 	{CodeInvalidExpression, "Check operator spelling, balanced brackets, and whether function capabilities are enabled.", []string{"invalid expression"}},
+	{CodeSyntaxDeclaration, "Rewrite it as a declaration: `name value`, `block \"id\" { ... }`, or a named block type the parser knows.", []string{"silently dropped"}},
+	{CodeInvalidExpression, "Assign the whole expression (`name (a * b)`) or compute it in a `let` first; a bare operator cannot start a field.", []string{"was truncated"}},
 	{CodeMatchNoCatchAll, "Add a `case ANY => ...` arm so every input is handled.", []string{"no catch-all case"}},
 
 	{CodeUnknownPredicate, "Declare the predicate, or correct the name.", []string{"unknown predicate"}},

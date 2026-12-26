@@ -1127,10 +1127,6 @@ func (s *decisionProgramState) invokeDocumentFunction(decl *documentFunction, ar
 		bodyOpts.AllowHash = opts.AllowHash
 		bodyOpts.AllowEncoding = opts.AllowEncoding
 		bodyOpts.AllowTime = opts.AllowTime
-		bodyOpts.AllowEnv = opts.AllowEnv
-		bodyOpts.Env = opts.Env
-		bodyOpts.Context = opts.Context
-		bodyOpts.Session = opts.Session
 		bodyOpts.AllowRandom = opts.AllowRandom
 		bodyOpts.StrictFunctions = opts.StrictFunctions
 		bodyOpts.MaxSteps = opts.MaxSteps
@@ -1258,10 +1254,6 @@ func (b *decisionBuilder) collectDocumentScope(prog *DecisionProgram, nodes []No
 		AllowHash:     b.opts.AllowHash,
 		AllowEncoding: b.opts.AllowEncoding,
 		AllowTime:     b.opts.AllowTime,
-		AllowEnv:      b.opts.AllowEnv,
-		Env:           b.opts.Env,
-		Context:       b.opts.Context,
-		Session:       b.opts.Session,
 		Now:           b.opts.Now,
 	}
 	for _, decl := range lets {
